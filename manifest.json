@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "id": "ujo4eva.network",
+  "name": "Network & Hotspot",
+  "version": "2.0.0",
+  "author": "ujo4eva",
+  "description": "Omarchy network panel with built-in Wi-Fi hotspot hosting (WPA2/WPA3, QR join, client list & aliases, participant limit, save-data, automatic firewall & VPN bypass)",
+  "homepage": "https://github.com/ujo4eva/omarchy-hotspot",
+  "license": "MIT",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "Network & Hotspot",
+    "description": "Wi-Fi, Ethernet, and built-in Wi-Fi hotspot hosting",
+    "category": "Network",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  },
+  "omarchy": {
+    "clonedFrom": "omarchy.network"
+  }
+}
