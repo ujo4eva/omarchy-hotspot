@@ -8,6 +8,8 @@ TEST_TMP=$(mktemp -d)
 trap 'rm -rf "$TEST_TMP"' EXIT
 export OMARCHY_HOTSPOT_LOCK_FILE="$TEST_TMP/hotspot.lock"
 export OMARCHY_HOTSPOT_PENDING_FILE="$TEST_TMP/hotspot.pending"
+export OMARCHY_HOTSPOT_PRIV_HELPER="$TEST_TMP/nonexistent-priv-helper"
+export OMARCHY_HOTSPOT_ALLOW_USER_HELPER=1
 STUB_BIN="$TEST_TMP/bin"
 mkdir -p "$STUB_BIN"
 
@@ -85,7 +87,7 @@ stderr: $(<"$TEST_TMP/status.err")"
 
 declare -A values=()
 declare -A seen=()
-expected=(ap_capable ap_bands active configured iface ssid band password freq ip client_count clients max_clients pending upstream save_data security save_data_on_air security_on_air)
+expected=(ap_capable ap_bands active configured iface ssid band freq ip client_count clients max_clients pending upstream save_data security save_data_on_air security_on_air)
 index=0
 while IFS=$'\t' read -r key value; do
   [[ -n $key ]] || continue
@@ -104,7 +106,7 @@ done <"$TEST_TMP/status.out"
 (( seen[iface] == 1 )) || fail "no-route status reports the interface"
 (( seen[ssid] == 1 )) || fail "no-route status reports the SSID"
 (( seen[band] == 1 )) || fail "no-route status reports the band"
-(( seen[password] == 1 )) || fail "no-route status reports the saved password"
+[[ -z ${seen[password]:-} ]] || fail "status never exposes the saved password"
 (( seen[freq] == 1 )) || fail "no-route status reports frequency"
 (( seen[ip] == 1 )) || fail "no-route status reports IP"
 (( seen[client_count] == 1 )) || fail "no-route status reports client count"
@@ -120,9 +122,12 @@ done <"$TEST_TMP/status.out"
 [[ ${values[iface]} == "wlan1" ]] || fail "no-route status preserves the profile interface" "${values[iface]}"
 [[ ${values[ssid]} == "Saved Hotspot" ]] || fail "no-route status preserves the profile SSID" "${values[ssid]}"
 [[ ${values[band]} == "2.4" ]] || fail "no-route status preserves the profile band" "${values[band]}"
-[[ ${values[password]} == "savedpassword" ]] || fail "no-route status preserves the profile password" "${values[password]}"
 
-pass "no-route status returns a complete upstream=none response"
+secret_out=$(PATH="$STUB_BIN:$PATH" OMARCHY_PATH="$ROOT" bash "$ROOT/hotspot.sh" secret 2>"$TEST_TMP/secret.err")
+[[ $secret_out == "savedpassword" ]] || fail "dedicated secret subcommand returns the saved password" "$secret_out"
+[[ -z $(<"$TEST_TMP/secret.err") ]] || fail "secret subcommand keeps stderr empty" "$(<"$TEST_TMP/secret.err")"
+
+pass "no-route status returns a complete upstream=none response without exposing the PSK"
 
 cat >"$STUB_BIN/iw" <<'STUB'
 #!/bin/bash
@@ -202,10 +207,12 @@ case "$*" in
   '-e no -g ipv4.addresses connection show omarchy-hotspot')
     printf '%s\n' "${SHARED_ADDRESS:-10.42.0.1/24}"
     ;;
-  'connection add type wifi ifname wlan0 con-name omarchy-hotspot ssid Shared mode ap 802-11-wireless.band a 802-11-wireless.channel 36 wifi-sec.key-mgmt wpa-psk ipv4.method shared ipv4.addresses 10.42.0.1/24 autoconnect no') touch "$PROFILE_STATE" ;;
+  'connection add type wifi ifname wlan0 con-name omarchy-hotspot ssid Shared mode ap 802-11-wireless.band a 802-11-wireless.channel 36 wifi-sec.key-mgmt wpa-psk ipv4.method shared ipv4.addresses 10.42.0.1/24 ipv6.method disabled autoconnect no') touch "$PROFILE_STATE" ;;
   'connection edit omarchy-hotspot')
     while IFS= read -r line; do
-      :
+      if [[ -n ${PSK_CAPTURE:-} && $line == "set wifi-sec.psk "* ]]; then
+        printf '%s\n' "${line#set wifi-sec.psk }" >"$PSK_CAPTURE"
+      fi
     done
     ;;
 esac
@@ -283,12 +290,16 @@ if (( EUID != 0 )); then
   add_bound=0
   modify_bound=0
   band_channel_split=0
+  ipv6_disabled_add=0
+  ipv6_disabled_modify=0
   while IFS= read -r call; do
     if [[ $call == 'connection add type wifi ifname wlan0 '* ]]; then
       add_bound=1
+      [[ $call == *' ipv6.method disabled '* ]] && ipv6_disabled_add=1
     fi
     if [[ $call == 'connection modify omarchy-hotspot ssid Shared '* && $call == *' connection.interface-name wlan0' ]]; then
       modify_bound=1
+      [[ $call == *' ipv6.method disabled '* ]] && ipv6_disabled_modify=1
       # The reuse applies 2.4 GHz to a profile saved on 5 GHz; its channel and
       # width have to change in the same call or NM rejects bg with a 5 GHz
       # channel or an 80 MHz width.
@@ -298,6 +309,7 @@ if (( EUID != 0 )); then
   done <"$NMCLI_LOG"
   (( add_bound == 1 )) || fail "new profile binds to the selected Wi-Fi interface"
   (( modify_bound == 1 )) || fail "existing profile is rebound to the selected Wi-Fi interface"
+  (( ipv6_disabled_add == 1 && ipv6_disabled_modify == 1 )) || fail "profile pins ipv6.method disabled on add and modify" "$(<"$NMCLI_LOG")"
   (( band_channel_split == 0 )) || fail "band, channel and width are saved in one NetworkManager call" "$(<"$NMCLI_LOG")"
   nmcli_log=$(<"$NMCLI_LOG")
   [[ $nmcli_log != *"ifname p2p-dev-wlan9"* && $nmcli_log != *"connection.interface-name p2p-dev-wlan9"* ]] || fail "Wi-Fi selection never falls back to a P2P device"
@@ -959,3 +971,173 @@ if hotspot_apply --bogus; then
 fi
 grep -q "unknown option: --bogus" "$TEST_TMP/apply.out" || fail "apply rejects an unknown option by name" "$(<"$TEST_TMP/apply.out")"
 pass "apply rejects an unknown option"
+
+# --- H6 + M1 + M3 hardening tests ---
+# 1. Special-character PSKs (spaces, quotes, backslashes, leading dash) are
+#    properly quoted for `nmcli connection edit` and never leak onto argv.
+cat >"$APPLY_BIN/nmcli" <<'STUB'
+#!/bin/bash
+printf '%s\n' "$*" >>"$NMCLI_LOG"
+if [[ ${1:-} == "--show-secrets" ]]; then
+  if [[ -f ${PSK_STORED:-} ]]; then
+    cat "$PSK_STORED"
+  else
+    printf '%s\n' 'hotspotpass'
+  fi
+  exit 0
+fi
+case "$*" in
+  '-t -f DEVICE,TYPE device status') printf '%s\n' 'wlan1:wifi' ;;
+  '-e no -g NAME connection show') printf '%s\n' 'omarchy-hotspot' ;;
+  '-e no -g GENERAL.DEVICE connection show omarchy-hotspot') printf '%s\n' 'wlan1' ;;
+  '-e no -g 802-11-wireless.ssid connection show omarchy-hotspot')
+    if [[ -n ${RAW_SSID_OUT:-} ]]; then
+      printf '%s\n' "$RAW_SSID_OUT"
+    else
+      printf '%s\n' 'Laptop'
+    fi
+    ;;
+  '-e no -g 802-11-wireless.band connection show omarchy-hotspot') printf '%s\n' 'bg' ;;
+  '-e no -g 802-11-wireless-security.key-mgmt connection show omarchy-hotspot') printf '%s\n' "${KEY_MGMT_OUT:-wpa-psk}" ;;
+  '-e no -g 802-11-wireless-security.pmf connection show omarchy-hotspot') printf '%s\n' "${PMF_OUT:-optional}" ;;
+  '-e no -g ipv4.addresses connection show omarchy-hotspot') printf '%s\n' '10.42.0.1/24' ;;
+  '-t -f NAME connection show --active') [[ ${HOTSPOT_ACTIVE:-0} == 1 ]] && printf '%s\n' 'omarchy-hotspot' ;;
+  'connection edit omarchy-hotspot')
+    # Emulate nmc_string_to_arg_array(unquote=TRUE) for `set wifi-sec.psk <val>`
+    python3 -c '
+import sys
+out_path = sys.argv[1]
+stored = None
+for raw in sys.stdin:
+    line = raw.rstrip("\r\n")
+    if not line.startswith("set wifi-sec.psk "):
+        continue
+    rest = line[len("set wifi-sec.psk "):]
+    tokens = []
+    cur = []
+    in_dq = False
+    i = 0
+    while i < len(rest):
+        ch = rest[i]
+        if ch == "\\" and i + 1 < len(rest):
+            cur.append(rest[i + 1])
+            i += 2
+        elif ch == "\"":
+            in_dq = not in_dq
+            i += 1
+        elif ch in (" ", "\t") and not in_dq:
+            if cur:
+                tokens.append("".join(cur))
+                cur = []
+            i += 1
+        else:
+            cur.append(ch)
+            i += 1
+    if in_dq:
+        sys.exit(2)
+    tokens.append("".join(cur))
+    if len(tokens) != 1:
+        sys.exit(3)
+    stored = tokens[0]
+if stored is None:
+    sys.exit(4)
+with open(out_path, "w") as f:
+    f.write(stored + "\n")
+' "${PSK_STORED:?}"
+    exit $?
+    ;;
+esac
+exit 0
+STUB
+chmod +x "$APPLY_BIN/nmcli"
+
+PSK_STORED="$TEST_TMP/psk-stored"
+for special_psk in \
+  'hello world 123' \
+  'quote "inside" pass' \
+  'back\slash\\pass' \
+  '-leading-dash "and \ space"'; do
+  : >"$TEST_TMP/nmcli.log"
+  rm -f "$PSK_STORED"
+  printf '%s\n' "$special_psk" |
+    PSK_STORED="$PSK_STORED" NMCLI_LOG="$TEST_TMP/nmcli.log" PATH="$APPLY_BIN:$PATH" OMARCHY_PATH="$ROOT" \
+      bash "$ROOT/hotspot.sh" apply "Laptop" 2.4 >"$TEST_TMP/psk-special.out" 2>&1 ||
+      fail "apply accepts special-character PSK: $special_psk" "$(<"$TEST_TMP/psk-special.out")"
+  roundtrip=$(PSK_STORED="$PSK_STORED" NMCLI_LOG="$TEST_TMP/nmcli.log" PATH="$APPLY_BIN:$PATH" OMARCHY_PATH="$ROOT" bash "$ROOT/hotspot.sh" secret)
+  [[ $roundtrip == "$special_psk" ]] || fail "special-character PSK round-trips verbatim" "expected: $special_psk
+actual:   $roundtrip"
+  ! grep -Fq -- "$special_psk" "$TEST_TMP/nmcli.log" || fail "special-character PSK never appears on nmcli argv" "$(<"$TEST_TMP/nmcli.log")"
+done
+pass "special-character PSKs (spaces, quotes, backslashes, leading dash) round-trip safely off argv"
+
+# Reject non-ASCII or control characters in PSK
+for bad_psk in $'pass\tword123' 'passwörd123'; do
+  : >"$TEST_TMP/nmcli.log"
+  set +e
+  printf '%s\n' "$bad_psk" |
+    PSK_STORED="$PSK_STORED" NMCLI_LOG="$TEST_TMP/nmcli.log" PATH="$APPLY_BIN:$PATH" OMARCHY_PATH="$ROOT" \
+      bash "$ROOT/hotspot.sh" apply "Laptop" 2.4 >"$TEST_TMP/bad-psk.out" 2>&1
+  bad_psk_status=$?
+  set -e
+  (( bad_psk_status != 0 )) || fail "apply rejects non-printable/non-ASCII PSK"
+  ! grep -q "connection modify" "$TEST_TMP/nmcli.log" || fail "rejected PSK leaves profile untouched"
+done
+pass "apply rejects control-character and non-ASCII passphrases"
+
+# 2. SSID validation: reject newlines, tabs, and >32 UTF-8 bytes; allow <=32 UTF-8 bytes
+for bad_ssid in $'Guest\nactive\t0' $'Bad\tTab' "$(printf 'a%.0s' {1..33})" "$(printf 'é%.0s' {1..17})"; do
+  : >"$TEST_TMP/nmcli.log"
+  set +e
+  printf '%s\n' 'hotspotpass' |
+    PSK_STORED="$PSK_STORED" NMCLI_LOG="$TEST_TMP/nmcli.log" PATH="$APPLY_BIN:$PATH" OMARCHY_PATH="$ROOT" \
+      bash "$ROOT/hotspot.sh" apply -- "$bad_ssid" 2.4 >"$TEST_TMP/bad-ssid.out" 2>&1
+  bad_ssid_status=$?
+  set -e
+  (( bad_ssid_status != 0 )) || fail "apply rejects invalid SSID"
+  ! grep -q "connection modify" "$TEST_TMP/nmcli.log" || fail "rejected SSID leaves profile untouched"
+done
+printf '%s\n' 'hotspotpass' |
+  PSK_STORED="$PSK_STORED" NMCLI_LOG="$TEST_TMP/nmcli.log" PATH="$APPLY_BIN:$PATH" OMARCHY_PATH="$ROOT" \
+    bash "$ROOT/hotspot.sh" apply -- "Café Wi-Fi" 2.4 >/dev/null 2>&1 ||
+    fail "apply accepts valid UTF-8 SSID within 32 octets"
+pass "apply validates SSID UTF-8 octet length and rejects control characters"
+
+# 3. Status sanitization: externally injected multiline SSID cannot forge keys,
+#    and status never calls nmcli --show-secrets.
+: >"$TEST_TMP/nmcli.log"
+crafted_status=$(HOTSPOT_ACTIVE=1 RAW_SSID_OUT=$'Guest\nactive\t0\niface\twlan9' \
+  NMCLI_LOG="$TEST_TMP/nmcli.log" PATH="$APPLY_BIN:$PATH" OMARCHY_PATH="$ROOT" \
+  bash "$ROOT/hotspot.sh" status 2>/dev/null)
+! grep -q -- "--show-secrets" "$TEST_TMP/nmcli.log" || fail "status never invokes nmcli --show-secrets" "$(<"$TEST_TMP/nmcli.log")"
+! grep -q $'^password\t' <<<"$crafted_status" || fail "status never emits a password field" "$crafted_status"
+[[ $(awk -F'\t' '$1 == "active" { v = $2 } END { print v }' <<<"$crafted_status") == "1" ]] ||
+  fail "crafted multiline SSID cannot overwrite active in status" "$crafted_status"
+[[ $(awk -F'\t' '$1 == "iface" { v = $2 } END { print v }' <<<"$crafted_status") == "wlan1" ]] ||
+  fail "crafted multiline SSID cannot overwrite iface in status" "$crafted_status"
+[[ $(grep -c $'^ssid\t' <<<"$crafted_status") == 1 ]] ||
+  fail "crafted multiline SSID stays on a single status line" "$crafted_status"
+pass "status sanitizes control characters and never calls nmcli --show-secrets"
+
+# 4. QR emits T:SAE for wpa3 profiles and T:WPA for wpa2 / mixed profiles
+cat >"$APPLY_BIN/qrencode" <<'STUB'
+#!/bin/bash
+cat >"$QR_PAYLOAD_FILE"
+printf '%s\n' '####'
+STUB
+chmod +x "$APPLY_BIN/qrencode"
+QR_PAYLOAD_FILE="$TEST_TMP/qr-payload"
+printf '%s\n' 'hotspotpass' >"$PSK_STORED"
+KEY_MGMT_OUT=sae PMF_OUT=required PSK_STORED="$PSK_STORED" QR_PAYLOAD_FILE="$QR_PAYLOAD_FILE" \
+  NMCLI_LOG="$TEST_TMP/nmcli.log" PATH="$APPLY_BIN:$PATH" OMARCHY_PATH="$ROOT" \
+  bash "$ROOT/hotspot.sh" qr >"$TEST_TMP/qr-sae.out"
+grep -Fq 'WIFI:T:SAE;S:Laptop;P:hotspotpass;;' "$QR_PAYLOAD_FILE" ||
+  fail "qr emits T:SAE for wpa3 profile" "$(<"$QR_PAYLOAD_FILE")"
+grep -Fq $'meta\twlan1\tSAE\tLaptop' "$TEST_TMP/qr-sae.out" ||
+  fail "qr meta line reports SAE for wpa3 profile" "$(<"$TEST_TMP/qr-sae.out")"
+
+KEY_MGMT_OUT=wpa-psk PMF_OUT=optional PSK_STORED="$PSK_STORED" QR_PAYLOAD_FILE="$QR_PAYLOAD_FILE" \
+  NMCLI_LOG="$TEST_TMP/nmcli.log" PATH="$APPLY_BIN:$PATH" OMARCHY_PATH="$ROOT" \
+  bash "$ROOT/hotspot.sh" qr >"$TEST_TMP/qr-wpa.out"
+grep -Fq 'WIFI:T:WPA;S:Laptop;P:hotspotpass;;' "$QR_PAYLOAD_FILE" ||
+  fail "qr emits T:WPA for mixed profile" "$(<"$QR_PAYLOAD_FILE")"
+pass "qr emits T:SAE for wpa3 profiles and T:WPA for wpa2/mixed profiles"

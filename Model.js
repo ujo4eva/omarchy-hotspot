@@ -663,12 +663,35 @@ function syncKeyedRows(model, rows, key) {
   }
 }
 
+function utf8ByteLength(str) {
+  var value = String(str || "")
+  var bytes = 0
+  for (var i = 0; i < value.length; i++) {
+    var code = value.charCodeAt(i)
+    if (code < 0x80) bytes += 1
+    else if (code < 0x800) bytes += 2
+    else if (code >= 0xd800 && code <= 0xdbff && i + 1 < value.length) {
+      bytes += 4
+      i++
+    } else bytes += 3
+  }
+  return bytes
+}
+
 function hotspotCredentialsError(ssid, password, tr) {
   var t = typeof tr === "function" ? tr : function(key, english) { return english }
-  if (String(ssid || "").trim() === "") return t("network.hotspotNameRequired", "Enter a hotspot name")
-  var length = String(password || "").length
+  var name = String(ssid || "").trim()
+  if (name === "") return t("network.hotspotNameRequired", "Enter a hotspot name")
+  if (/[\u0000-\u001f\u007f]/.test(name) || utf8ByteLength(name) > 32) {
+    return t("network.hotspotNameInvalid", "Hotspot name must be 1-32 bytes without control characters")
+  }
+  var secret = String(password || "")
+  var length = secret.length
   if (length < 8) return t("network.hotspotPasswordTooShort", "Password needs 8+ characters")
   if (length > 63) return t("network.hotspotPasswordTooLong", "Password can't exceed 63 characters")
+  if (!/^[\u0020-\u007e]+$/.test(secret)) {
+    return t("network.hotspotPasswordInvalid", "Password must use printable ASCII characters")
+  }
   return ""
 }
 

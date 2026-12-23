@@ -237,6 +237,12 @@ Panel {
   // prefill the editable fields once per open; after that the poll must leave
   // them alone so it doesn't fight the user's typing and revert the values.
   property bool hotspotLoaded: false
+  // The PSK is no longer echoed by periodic `status` polling; it is fetched on
+  // demand via `hotspot.sh secret` only when opening the editor or starting an
+  // already-configured hotspot, and cleared when the panel closes.
+  property bool hotspotSecretLoaded: false
+  property string hotspotPendingAction: ""  // "" | "start" | "apply"
+  property int hotspotSecretGeneration: 0
   // The hotspot fields the user has changed since opening the panel, by name.
   // The first status read fills only the others, so a late read never
   // overwrites an edit, and an edit to one field never stops the rest from
@@ -479,6 +485,7 @@ Panel {
 
   Component.onDestruction: {
     if (scannerDevice && !otherPanelOpen()) scannerDevice.scannerEnabled = false
+    cancelHotspotAction()
   }
 
   // KeyboardPanel primes layer-shell focus whenever the panel opens. That's
@@ -489,6 +496,11 @@ Panel {
       refreshHotspot()
       hotspotFocusIndex = 0
       hotspotLoaded = false
+      hotspotSecretLoaded = false
+      hotspotPendingAction = ""
+      hotspotSecretGeneration++
+      hotspotPassword = ""
+      hotspotPasswordVisible = false
       hotspotEditedFields = ({})
       resetHotspotErrors()
       selectedIndex = wifiNetworks.length > 0 ? 0 : -1
@@ -499,6 +511,13 @@ Panel {
       syncBandIndex()
       cursorActive = hasCaptivePortal
     } else {
+      // Drop the in-memory passphrase when the panel closes so it isn't held
+      // between opens.
+      hotspotPassword = ""
+      hotspotPasswordVisible = false
+      hotspotSecretLoaded = false
+      hotspotPendingAction = ""
+      hotspotSecretGeneration++
       // Drop a restart armed by this open: without it a close/reopen inside
       // the 100ms window reuses the running timer and re-enables the scanner
       // almost immediately, undoing the deferral #6605 restored.
@@ -1330,7 +1349,6 @@ Panel {
     }
     hotspotStatusError = ""
     var next = Model.parseHotspotStatus(output)
-    if (next.ap_capable !== "1" && hotspot.ap_capable === "1") next.ap_capable = "1"
     var wasActive = hotspot.active === "1"
     hotspot = next
     // What is on air comes from the applied connection when status can read
@@ -1352,13 +1370,23 @@ Panel {
     if (!hotspotLoaded) {
       hotspotLoaded = true
       if (!hotspotEditedFields.ssid && next.ssid) hotspotSsid = next.ssid
-      if (!hotspotEditedFields.password && next.password) hotspotPassword = next.password
       if (!hotspotEditedFields.band) hotspotBand = Model.hotspotDefaultBand(next)
       if (!hotspotEditedFields.saveData) hotspotSaveData = Model.hotspotSaveData(next)
       if (!hotspotEditedFields.security) hotspotSecurity = Model.hotspotSecurity(next)
       if (!hotspotEditedFields.limit) hotspotMaxClients = Model.hotspotMaxClients(next)
     }
+    if (hotspotSetupOpen && next.configured === "1" && !hotspotSecretLoaded && !hotspotEditedFields.password) {
+      loadHotspotSecret()
+    }
     if ((next.active === "1") !== wasActive) syncWifiNetworks()
+  }
+
+  function loadHotspotSecret() {
+    if (hotspotSecretProc.running) return
+    hotspotSecretGeneration++
+    hotspotSecretProc.runGeneration = hotspotSecretGeneration
+    hotspotSecretProc.command = [hotspotCommand, "secret"]
+    hotspotSecretProc.running = true
   }
 
   // Start and Save send the whole draft. A reopen keeps the last draft until
@@ -1366,14 +1394,21 @@ Panel {
   // settings changed elsewhere (the CLI, another session) back as stale ones.
   function startHotspot() {
     if (hotspotBusy || !hotspotLoaded) return
+    if (hotspotConfigured && !hotspotSecretLoaded && !hotspotEditedFields.password && hotspotPassword === "") {
+      hotspotPendingAction = "start"
+      loadHotspotSecret()
+      return
+    }
     var err = Model.hotspotCredentialsError(hotspotSsid, hotspotPassword, hotspotStrings.t)
     if (err !== "") { hotspotError = err; return }
     hotspotActionKind = "start"
     hotspotBusy = true
     hotspotError = ""
+    hotspotActionProc.timedOut = false
     hotspotActionProc.secret = hotspotPassword
     // Options first, then `--`, so a name starting with a dash stays a name.
     hotspotActionProc.command = [hotspotCommand, "start", "--save-data=" + hotspotSaveData, "--security=" + hotspotSecurity, "--", hotspotSsid.trim(), hotspotBand, hotspotLimitArgument]
+    hotspotActionTimeout.restart()
     hotspotActionProc.running = true
   }
 
@@ -1382,7 +1417,10 @@ Panel {
     hotspotActionKind = "stop"
     hotspotBusy = true
     hotspotError = ""
+    hotspotActionProc.timedOut = false
+    hotspotActionProc.secret = ""
     hotspotActionProc.command = [hotspotCommand, "stop"]
+    hotspotActionTimeout.restart()
     hotspotActionProc.running = true
   }
 
@@ -1393,6 +1431,9 @@ Panel {
 
   function toggleHotspotSetup() {
     hotspotSetupOpen = !hotspotSetupOpen
+    if (hotspotSetupOpen && hotspotConfigured && !hotspotSecretLoaded && !hotspotEditedFields.password) {
+      loadHotspotSecret()
+    }
   }
 
   // Opens the panel with the credential box (SSID / password / band) already
@@ -1400,6 +1441,9 @@ Panel {
   function openHotspotSetup() {
     open()
     hotspotSetupOpen = true
+    if (hotspotConfigured && !hotspotSecretLoaded && !hotspotEditedFields.password) {
+      loadHotspotSecret()
+    }
     focusHotspot()
   }
 
@@ -1408,14 +1452,49 @@ Panel {
   // profile is the single source of truth; no plaintext copy is kept.
   function applyHotspot() {
     if (hotspotBusy || !hotspotLoaded) return
+    if (hotspotConfigured && !hotspotSecretLoaded && !hotspotEditedFields.password && hotspotPassword === "") {
+      hotspotPendingAction = "apply"
+      loadHotspotSecret()
+      return
+    }
     var err = Model.hotspotCredentialsError(hotspotSsid, hotspotPassword, hotspotStrings.t)
     if (err !== "") { hotspotError = err; return }
     hotspotActionKind = "apply"
     hotspotBusy = true
     hotspotError = ""
+    hotspotActionProc.timedOut = false
     hotspotActionProc.secret = hotspotPassword
     hotspotActionProc.command = [hotspotCommand, "apply", "--save-data=" + hotspotSaveData, "--security=" + hotspotSecurity, "--", hotspotSsid.trim(), hotspotBand, hotspotLimitArgument]
+    hotspotActionTimeout.restart()
     hotspotActionProc.running = true
+  }
+
+  function finishHotspotActionTimeout() {
+    hotspotActionTimeout.stop()
+    hotspotActionCancelFallback.stop()
+    hotspotActionProc.secret = ""
+    var kind = root.hotspotActionKind
+    root.hotspotBusy = false
+    root.hotspotActionKind = ""
+    if (kind !== "") {
+      root.hotspotError = root.hotspotActionFailure(kind, hotspotStrings.t("network.hotspotActionTimedOut"))
+    }
+    Qt.callLater(function() {
+      root.refreshHotspot(true)
+      root.refresh()
+    })
+  }
+
+  function cancelHotspotAction() {
+    hotspotActionTimeout.stop()
+    hotspotActionCancelFallback.stop()
+    hotspotActionProc.secret = ""
+    if (hotspotActionProc.running) {
+      hotspotActionProc.timedOut = false
+      hotspotActionProc.signal(15)
+    }
+    hotspotBusy = false
+    hotspotActionKind = ""
   }
 
   function beginHotspotAlias(client) {
@@ -1491,7 +1570,7 @@ Panel {
     cancelPasswordPrompt()
     var payload = {}
     if (hotspot.iface) payload.iface = hotspot.iface
-    if (hotspotSsid) payload.ssid = hotspotSsid
+    if (hotspot.ssid) payload.ssid = hotspot.ssid
     bar.shell.summon("omarchy.wifiqr", JSON.stringify(payload))
   }
 
@@ -1686,12 +1765,41 @@ Panel {
     }
   }
 
+  // On-demand secret fetch when opening the setup editor or starting an
+  // already-configured hotspot without echoing the PSK on every status poll.
+  Process {
+    id: hotspotSecretProc
+    property int runGeneration: 0
+    stdout: StdioCollector { id: hotspotSecretOut; waitForEnd: true }
+    onExited: function(exitCode) {
+      const run = hotspotSecretProc.runGeneration
+      const raw = String(hotspotSecretOut.text || "").replace(/\r?\n$/, "")
+      Qt.callLater(function() {
+        if (run !== root.hotspotSecretGeneration) return
+        var pending = root.hotspotPendingAction
+        root.hotspotPendingAction = ""
+        if (exitCode === 0) {
+          root.hotspotSecretLoaded = true
+          if (!root.hotspotEditedFields.password) root.hotspotPassword = raw
+          if (pending === "start") root.startHotspot()
+          else if (pending === "apply") root.applyHotspot()
+        } else if (pending !== "") {
+          root.hotspotError = root.hotspotActionFailure(pending)
+        }
+      })
+    }
+  }
+
   Process {
     id: hotspotActionProc
     property string secret: ""
+    property bool timedOut: false
     stdinEnabled: true
     stdout: StdioCollector { waitForEnd: true }
     stderr: StdioCollector { id: hotspotErr; waitForEnd: true }
+    onRunningChanged: {
+      if (!running) secret = ""
+    }
     onStarted: {
       if (secret !== "") {
         write(secret + "\n")
@@ -1699,6 +1807,14 @@ Panel {
       }
     }
     onExited: function(exitCode) {
+      hotspotActionTimeout.stop()
+      hotspotActionCancelFallback.stop()
+      secret = ""
+      if (timedOut) {
+        timedOut = false
+        root.finishHotspotActionTimeout()
+        return
+      }
       root.hotspotBusy = false
       if (exitCode !== 0) {
         var kind = root.hotspotActionKind
@@ -1707,7 +1823,7 @@ Panel {
         // after the event loop settles and surface the command's own reason
         // (missing dnsmasq, unsupported band, ...) instead of a generic line.
         Qt.callLater(function() {
-          var reason = String(hotspotErr.text || "").replace(/\s+/g, " ").trim()
+          var reason = String(hotspotErr.text || "").replace(/\s+/g, " ").trim().slice(0, 500)
           root.hotspotError = root.hotspotActionFailure(kind, reason)
         })
       }
@@ -1716,6 +1832,33 @@ Panel {
         root.refreshHotspot(true)
         root.refresh()
       })
+    }
+  }
+
+  Timer {
+    id: hotspotActionTimeout
+    interval: 35000
+    repeat: false
+    onTriggered: {
+      if (!root.hotspotBusy) return
+      if (hotspotActionProc.running) {
+        hotspotActionProc.timedOut = true
+        hotspotActionProc.signal(15)
+        hotspotActionCancelFallback.restart()
+        return
+      }
+      root.finishHotspotActionTimeout()
+    }
+  }
+
+  Timer {
+    id: hotspotActionCancelFallback
+    interval: 8000
+    repeat: false
+    onTriggered: {
+      hotspotActionProc.timedOut = false
+      hotspotActionProc.running = false
+      root.finishHotspotActionTimeout()
     }
   }
 
