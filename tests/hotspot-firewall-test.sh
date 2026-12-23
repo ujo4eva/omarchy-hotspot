@@ -36,6 +36,11 @@ export UFW_SHOW_ALLOWED=0
 export OMARCHY_HOTSPOT_LOCK_FILE="$TEST_TMP/hotspot.lock" OMARCHY_HOTSPOT_LOCK_WAIT=2
 export OMARCHY_HOTSPOT_PENDING_FILE="$TEST_TMP/hotspot.pending"
 export OMARCHY_HOTSPOT_UFW_RULES="$UFW_RULES_FILE"
+export OMARCHY_HOTSPOT_PRIV_HELPER="$TEST_TMP/nonexistent-priv-helper"
+export OMARCHY_HOTSPOT_ALLOW_USER_HELPER=1
+export PROFILE_MODE="ap"
+export PROFILE_IPV4_METHOD="shared"
+export MAIN_DEFAULT_ROUTE=""
 : >"$UFW_STATE"
 : >"$UFW_LOG"
 : >"$UFW_SHOW_LOG"
@@ -125,12 +130,18 @@ case "$*" in
   '-e no -g 802-11-wireless.band connection show omarchy-hotspot')
     [[ -e $PROFILE_STATE ]] && printf '%s\n' 'bg'
     ;;
+  '-e no -g 802-11-wireless.mode connection show omarchy-hotspot')
+    [[ -e $PROFILE_STATE ]] && printf '%s\n' "${PROFILE_MODE:-ap}"
+    ;;
+  '-e no -g ipv4.method connection show omarchy-hotspot')
+    [[ -e $PROFILE_STATE ]] && printf '%s\n' "${PROFILE_IPV4_METHOD:-shared}"
+    ;;
   'connection edit omarchy-hotspot')
     while IFS= read -r line; do
       :
     done
     ;;
-  'connection add type wifi ifname wlan2 con-name omarchy-hotspot ssid Shared mode ap 802-11-wireless.band bg 802-11-wireless.channel 6 wifi-sec.key-mgmt wpa-psk ipv4.method shared ipv4.addresses 10.42.0.1/24 autoconnect no')
+  'connection add type wifi ifname wlan2 con-name omarchy-hotspot ssid Shared mode ap 802-11-wireless.band bg 802-11-wireless.channel 6 wifi-sec.key-mgmt wpa-psk ipv4.method shared ipv4.addresses 10.42.0.1/24 ipv6.method disabled autoconnect no')
     touch "$PROFILE_STATE"
     ;;
   'connection up omarchy-hotspot')
@@ -264,6 +275,10 @@ if [[ $* == '-o link show' ]]; then
   [[ -z ${ROUTING_LINK:-} ]] || printf '3: %s@if4: <BROADCAST,MULTICAST,UP> mtu 1500\n' "$ROUTING_LINK"
   exit 0
 fi
+if [[ $* == '-4 route show table main default' ]]; then
+  [[ -n ${MAIN_DEFAULT_ROUTE:-} ]] && printf '%s\n' "$MAIN_DEFAULT_ROUTE"
+  exit 0
+fi
 if [[ $* == '-4 rule show' ]]; then
   printf '0:\tfrom all lookup local\n'
   [[ -s ${IP_RULE_STATE:-} ]] && cat "$IP_RULE_STATE"
@@ -273,13 +288,21 @@ fi
 if [[ $1 == '-4' && $2 == 'rule' && $3 == 'add' ]]; then
   printf 'ip %s\n' "$*" >>"$IP_RULE_LOG"
   [[ ${FAIL_ROUTING_ADD:-0} != 1 ]] || exit 1
-  printf '%s:\tfrom all iif %s lookup %s\n' "$9" "$5" "$7" >>"$IP_RULE_STATE"
+  if [[ ${10:-} == 'protocol' && -n ${11:-} ]]; then
+    printf '%s:\tfrom all iif %s lookup %s proto %s\n' "$9" "$5" "$7" "${11}" >>"$IP_RULE_STATE"
+  else
+    printf '%s:\tfrom all iif %s lookup %s\n' "$9" "$5" "$7" >>"$IP_RULE_STATE"
+  fi
   exit 0
 fi
 if [[ $1 == '-4' && $2 == 'rule' && $3 == 'del' ]]; then
   printf 'ip %s\n' "$*" >>"$IP_RULE_LOG"
   [[ ${FAIL_ROUTING_DEL:-0} != 1 ]] || exit 1
-  grep -vF "iif $5 lookup $7" "$IP_RULE_STATE" >"$IP_RULE_STATE.tmp" || true
+  if [[ ${10:-} == 'protocol' && -n ${11:-} ]]; then
+    grep -vF "iif $5 lookup $7 proto ${11}" "$IP_RULE_STATE" >"$IP_RULE_STATE.tmp" || true
+  else
+    grep -vF "iif $5 lookup $7" "$IP_RULE_STATE" >"$IP_RULE_STATE.tmp" || true
+  fi
   mv "$IP_RULE_STATE.tmp" "$IP_RULE_STATE"
   exit 0
 fi
@@ -307,6 +330,7 @@ case "${1:-}" in
   routing-rollback) shift; routing_rollback "$@" ;;
   host-prepare) shift; host_prepare "$@" ;;
   release) shift; hotspot_release "$@" ;;
+  dispatcher-down) shift; dispatcher_down "$@" ;;
   *) exit 97 ;;
 esac
 STUB
@@ -335,6 +359,8 @@ done <"$ROOT/hotspot.sh" >"$FUNCTIONS"
   # The host's own sysctl config must not decide whether forwarding is kept.
   printf 'SYSCTL_CONFIG_FILES=()\n'
   printf 'HOTSPOT_PENDING_FILE=%q\n' "$TEST_TMP/hotspot.pending"
+  printf 'PRIV_HELPER_PATH=%q\n' "$OMARCHY_HOTSPOT_PRIV_HELPER"
+  printf 'ALLOW_USER_HELPER=%q\n' "$OMARCHY_HOTSPOT_ALLOW_USER_HELPER"
 } >"$TEST_PATHS"
 
 run_isolated() {
@@ -397,6 +423,7 @@ write_user_rules() {
   done
 }
 
+touch "$PROFILE_STATE"
 cat >"$TEST_TMP/apply-driver.sh" <<'DRIVER'
 require_privileged() { :; }
 HOTSPOT_STATE_DIR="$TEST_STATE_DIR"
@@ -405,10 +432,10 @@ FORWARDING_STATE_FILE="$TEST_STATE_DIR/forwarding.state"
 export UFW_SHOW_ALLOWED=1
 subnet=$(shared_subnet)
 [[ $subnet == "10.55.0.0/24" ]]
-mapfile -t added < <(firewall_apply wlan2 "$subnet")
+mapfile -t added < <(firewall_apply)
 (( ${#added[@]} == 4 ))
 [[ $(stat -c %a "$FIREWALL_STATE_FILE") == "644" ]]
-mapfile -t second < <(firewall_apply wlan2 "$subnet")
+mapfile -t second < <(firewall_apply)
 (( ${#second[@]} == 0 ))
 count=0
 while IFS=$'\t' read -r iface saved_subnet tag; do
@@ -445,11 +472,12 @@ HOTSPOT_STATE_DIR="$TEST_STATE_DIR"
 FIREWALL_STATE_FILE="$TEST_STATE_DIR/firewall.state"
 FORWARDING_STATE_FILE="$TEST_STATE_DIR/forwarding.state"
 export UFW_SHOW_ALLOWED=1
-PROFILE_ADDRESS='10.55.0.1/24,10.66.0.1/24'
-[[ $(shared_subnet) == "10.55.0.0/24" ]]
-firewall_apply wlan2 10.42.0.0/24 >/dev/null
+touch "$PROFILE_STATE"
+PROFILE_ADDRESS='10.42.0.1/24,10.66.0.1/24'
+[[ $(shared_subnet) == "10.42.0.0/24" ]]
+firewall_apply >/dev/null
 PROFILE_ADDRESS='10.55.0.1/24'
-firewall_apply wlan2 10.55.0.0/24 >/dev/null
+firewall_apply >/dev/null
 # The DHCP rule is per interface, so the second subnet finds the first one's
 # rule already recorded and does not claim it again.
 [[ $(wc -l <"$FIREWALL_STATE_FILE") == 7 ]]
@@ -461,7 +489,7 @@ run_isolated "$TEST_TMP/ownership-driver.sh"
 pass "teardown removes retained interface and subnet ownership after profile changes"
 
 cat >"$TEST_TMP/guard-driver.sh" <<'DRIVER'
-firewall_apply wlan2 10.55.0.0/24
+firewall_apply
 DRIVER
 : >"$UFW_LOG"
 if (( EUID != 0 )); then
@@ -478,11 +506,17 @@ else
 fi
 
 for args in \
-  'firewall-apply' \
+  'firewall-apply eth0 0.0.0.0/0' \
   'firewall-apply wlan2' \
-  'firewall-apply wlan2 10.55.0.0/24 extra' \
-  'firewall-apply wlan2 not-a-subnet' \
-  'firewall-rollback wlan2 10.55.0.0/24 all'; do
+  'firewall-apply wlan2 10.55.0.0/24' \
+  'firewall-rollback' \
+  'firewall-rollback wlan2 10.55.0.0/24 dhcp' \
+  'firewall-rollback all' \
+  'routing-apply eth0' \
+  'routing-rollback eth0' \
+  'host-prepare eth0 0.0.0.0/0 1 1 1' \
+  'forwarding-enable extra' \
+  'dispatcher-down extra'; do
   : >"$PRIVILEGED_LOG"
   set +e
   dispatch_output=$(PATH="$STUB_BIN:$PATH" OMARCHY_PATH="$ROOT" bash "$ROOT/hotspot.sh" $args 2>&1)
@@ -492,7 +526,7 @@ for args in \
   [[ $dispatch_output == *"invalid internal"* ]] || fail "invalid internal dispatch explains the contract: $args" "$dispatch_output"
   [[ ! -s $PRIVILEGED_LOG ]] || fail "invalid internal dispatch never escalates: $args" "$(<"$PRIVILEGED_LOG")"
 done
-pass "privileged firewall functions enforce EUID and dispatch argument contracts"
+pass "privileged firewall functions enforce EUID and reject caller-supplied iface/CIDR/flags"
 
 for backend in firewalld nftables; do
   if [[ $backend == firewalld ]]; then
@@ -614,7 +648,8 @@ HOTSPOT_STATE_DIR="$TEST_STATE_DIR"
 FIREWALL_STATE_FILE="$TEST_STATE_DIR/firewall.state"
 FORWARDING_STATE_FILE="$TEST_STATE_DIR/forwarding.state"
 export UFW_SHOW_ALLOWED=1
-firewall_apply wlan2 10.55.0.0/24 >/dev/null
+touch "$PROFILE_STATE"
+firewall_apply >/dev/null
 DRIVER
 if (( EUID != 0 )); then
   run_isolated "$TEST_TMP/seed-complete-driver.sh"
@@ -871,22 +906,23 @@ extract_function() {
 # script's own entrypoint; the root branch is probed further down.
 if (( $(id -u) != 0 )); then
   reset_firewall_fixture
+  touch "$PROFILE_STATE"
   cat >"$TEST_TMP/escalation-argv-driver.sh" <<'DRIVER'
 self_path >"$TEST_TMP/escalation-self"
-privileged_run firewall-rollback wlan2 10.55.0.0/24 dhcp
+privileged_run firewall-rollback dhcp
 escalate_status=0
 privileged_run firewall-explode 2>/dev/null || escalate_status=$?
 (( escalate_status == 2 )) || { echo "unknown action: $escalate_status" >&2; exit 1; }
 DRIVER
   run_isolated "$TEST_TMP/escalation-argv-driver.sh" </dev/null 2>/dev/null
-  [[ $(<"$PRIVILEGED_LOG") == "pkexec $(<"$TEST_TMP/escalation-self") firewall-rollback wlan2 10.55.0.0/24 dhcp" ]] ||
+  [[ $(<"$PRIVILEGED_LOG") == "pkexec $(<"$TEST_TMP/escalation-self") firewall-rollback dhcp" ]] ||
     fail "privileged_run escalates the action name and arguments to the script" "$(<"$PRIVILEGED_LOG")"
   pass "privileged_run escalates the action name and arguments, and nothing unknown"
 fi
 
 extract_function privileged_function "$ROOT/hotspot.sh" "$TEST_TMP/privileged-function.sh"
 [[ -s $TEST_TMP/privileged-function.sh ]] || fail "hotspot maps privileged action names to functions"
-for action in firewall-apply firewall-rollback forwarding-enable forwarding-restore routing-apply routing-rollback host-prepare; do
+for action in firewall-apply firewall-rollback forwarding-enable forwarding-restore routing-apply routing-rollback host-prepare dispatcher-down; do
   mapped=$(bash -c 'source "$1"; privileged_function "$2"' _ "$TEST_TMP/privileged-function.sh" "$action") ||
     fail "privileged action $action has a function mapping"
   [[ $mapped == "${action//-/_}" ]] || fail "privileged action $action maps to its own function name" "$mapped"
@@ -901,6 +937,7 @@ pass "privileged action names map to real function names"
 
 if unshare --user --map-root-user true 2>/dev/null; then
   reset_firewall_fixture
+  touch "$PROFILE_STATE"
   : >"$PRIVILEGED_LOG"
   cat >"$TEST_TMP/root-path-driver.sh" <<'DRIVER'
 HOTSPOT_STATE_DIR="$TEST_STATE_DIR"
@@ -912,10 +949,10 @@ export UFW_SHOW_ALLOWED=1
 privileged_run forwarding-enable
 [[ $(<"$FORWARDING_STATE_VALUE") == 1 ]]
 [[ -e $FORWARDING_STATE_FILE ]]
-out=$(privileged_run firewall-apply wlan2 10.55.0.0/24)
+out=$(privileged_run firewall-apply)
 [[ $out == $'dhcp\ndns-udp\ndns-tcp\nforward' ]]
 [[ $(wc -l <"$FIREWALL_STATE_FILE") == 4 ]]
-privileged_run firewall-rollback wlan2 10.55.0.0/24 dhcp dns-udp dns-tcp forward
+privileged_run firewall-rollback dhcp dns-udp dns-tcp forward
 [[ ! -s $UFW_STATE ]]
 [[ ! -s $FIREWALL_STATE_FILE ]]
 privileged_run forwarding-restore
@@ -1057,24 +1094,26 @@ run_isolated "$TEST_TMP/duplicate-state-driver.sh"
 pass "a duplicated ownership record is rejected instead of reconciled twice"
 
 cat >"$TEST_TMP/rules-file-match-driver.sh" <<'DRIVER'
+set -u
 HOTSPOT_STATE_DIR="$TEST_STATE_DIR"
 FIREWALL_STATE_FILE="$TEST_STATE_DIR/firewall.state"
 FORWARDING_STATE_FILE="$TEST_STATE_DIR/forwarding.state"
-rules=$(cat "$OMARCHY_HOTSPOT_UFW_RULES")
-firewall_rules_file_tag_present "$rules" wlan2 10.55.0.0/24 forward
-firewall_rules_file_tag_present "$rules" wlan2 10.55.0.0/24 dns-udp
-firewall_rules_file_tag_present "$rules" wlan2 10.55.0.0/24 dhcp
-if firewall_rules_file_tag_present "$rules" wlan2 10.99.0.0/24 forward; then
+# Deliberately NOT named `rules` to prove L1 dynamic-scoping bug is gone.
+user_rules=$(cat "$OMARCHY_HOTSPOT_UFW_RULES")
+firewall_rules_file_tag_present "$user_rules" wlan2 10.55.0.0/24 forward
+firewall_rules_file_tag_present "$user_rules" wlan2 10.55.0.0/24 dns-udp
+firewall_rules_file_tag_present "$user_rules" wlan2 10.55.0.0/24 dhcp
+if firewall_rules_file_tag_present "$user_rules" wlan2 10.99.0.0/24 forward; then
   echo "a stale subnet reads as this hotspot's forwarding rule" >&2
   exit 1
 fi
-if firewall_rules_file_tag_present "$rules" wlan9 10.55.0.0/24 dhcp; then
+if firewall_rules_file_tag_present "$user_rules" wlan9 10.55.0.0/24 dhcp; then
   echo "another interface reads as this hotspot's DHCP rule" >&2
   exit 1
 fi
 printf '%s\n' '-A ufw-user-input -s 10.55.0.0/24 -i wlan2 -m comment --comment omarchy-hotspot:forward -j ACCEPT' >"$OMARCHY_HOTSPOT_UFW_RULES"
-rules=$(cat "$OMARCHY_HOTSPOT_UFW_RULES")
-if firewall_rules_file_tag_present "$rules" wlan2 10.55.0.0/24 forward; then
+user_rules=$(cat "$OMARCHY_HOTSPOT_UFW_RULES")
+if firewall_rules_file_tag_present "$user_rules" wlan2 10.55.0.0/24 forward; then
   echo "an input rule reads as this hotspot's forwarding rule" >&2
   exit 1
 fi
@@ -1130,16 +1169,15 @@ FORWARDING_STATE_FILE="$TEST_STATE_DIR/forwarding.state"
 SYSCTL_CONFIG_FILES=("$TEST_STATE_DIR"/sysctl.d/*.conf)
 forwarding_restore
 DRIVER
-for router in container vm-bridge shared-connection wireguard tailscale sysctl-config; do
+for router in container vm-bridge shared-connection wireguard sysctl-config; do
   reset_firewall_fixture
   printf '%s\n' 1 >"$FORWARDING_STATE_VALUE"
-  printf '%s\n' enabled >"$FORWARDING_STATE"
+  printf '%s\n' prior=0 >"$FORWARDING_STATE"
   case $router in
     container) export ROUTING_LINK=docker0 ;;
     vm-bridge) export ROUTING_LINK=virbr0 ;;
     shared-connection) export OTHER_SHARED_CONNECTION="Ethernet share" ;;
     wireguard) export ROUTING_LINK=wg0 ;;
-    tailscale) export ROUTING_LINK=tailscale0 ;;
     sysctl-config)
       mkdir -p "$TEST_STATE_DIR/sysctl.d"
       printf '%s\n' '# router' 'net.ipv4.ip_forward = 1' >"$TEST_STATE_DIR/sysctl.d/30-router.conf"
@@ -1152,12 +1190,36 @@ for router in container vm-bridge shared-connection wireguard tailscale sysctl-c
   [[ ! -e $FORWARDING_STATE ]] || fail "the hotspot still gives up its forwarding claim ($router)"
   [[ $output == *"leaving IPv4 forwarding on"* ]] || fail "keeping forwarding on is explained ($router)" "$output"
 done
+# H5: A normal tailscale0 client interface (without sysctl ip_forward=1) must
+# NOT permanently stick net.ipv4.ip_forward=1 after the hotspot stops.
+reset_firewall_fixture
+printf '%s\n' 1 >"$FORWARDING_STATE_VALUE"
+printf '%s\n' prior=0 >"$FORWARDING_STATE"
+ROUTING_LINK=tailscale0 run_isolated "$TEST_TMP/forwarding-shared-driver.sh"
+[[ $(<"$FORWARDING_STATE_VALUE") == 0 ]] || fail "normal tailscale0 client does not keep IPv4 forwarding stuck on"
+# And a pre-existing wg0 client that was already up when ip_forward was 0 is
+# recorded in forwarding.state and also allows clean restoration to 0.
+reset_firewall_fixture
+touch "$PROFILE_STATE"
+printf '%s\n' 0 >"$FORWARDING_STATE_VALUE"
+cat >"$TEST_TMP/forwarding-preexisting-wg-driver.sh" <<'DRIVER'
+require_privileged() { :; }
+HOTSPOT_STATE_DIR="$TEST_STATE_DIR"
+FORWARDING_STATE_FILE="$TEST_STATE_DIR/forwarding.state"
+SYSCTL_CONFIG_FILES=()
+forwarding_enable
+grep -q '^prior=0$' "$FORWARDING_STATE_FILE"
+grep -q '^ignored_ifaces=.*wg0' "$FORWARDING_STATE_FILE"
+forwarding_restore
+DRIVER
+ROUTING_LINK=wg0 run_isolated "$TEST_TMP/forwarding-preexisting-wg-driver.sh"
+[[ $(<"$FORWARDING_STATE_VALUE") == 0 ]] || fail "pre-existing client wg0 restores IPv4 forwarding to recorded prior=0"
 reset_firewall_fixture
 printf '%s\n' 1 >"$FORWARDING_STATE_VALUE"
 printf '%s\n' enabled >"$FORWARDING_STATE"
 run_isolated "$TEST_TMP/forwarding-shared-driver.sh"
 [[ $(<"$FORWARDING_STATE_VALUE") == 0 ]] || fail "forwarding is restored when nothing else routes"
-pass "releasing forwarding leaves it on while a container, VM bridge, VPN tunnel, other shared connection or sysctl config routes"
+pass "releasing forwarding keeps real routers on while restoring prior=0 past tailscale0/pre-existing client tunnels"
 
 reset_firewall_fixture
 run_isolated "$TEST_TMP/seed-complete-driver.sh"
@@ -1201,6 +1263,7 @@ grep -q 'omarchy-hotspot:forward' "$UFW_STATE" || fail "only the failed rule is 
 pass "a failed rule delete does not stop the remaining rules being removed"
 
 reset_firewall_fixture
+touch "$PROFILE_STATE"
 cat >"$UFW_STATE" <<'RULES'
 allow in on wlan2 proto udp to any port 67 comment omarchy-hotspot:dhcp
 route allow in on wlan2 from 10.55.0.0/24 comment omarchy-hotspot:forward
@@ -1211,7 +1274,7 @@ require_privileged() { :; }
 export UFW_SHOW_ALLOWED=1
 firewall_remove
 cmp -s "$UFW_STATE" "$TEST_TMP/preexisting-rules" || { echo "removal with no records deleted a rule" >&2; exit 1; }
-installed=$(firewall_apply wlan2 10.55.0.0/24)
+installed=$(firewall_apply)
 [[ $installed == $'dns-udp\ndns-tcp' ]] || { echo "apply reported installing: $installed" >&2; exit 1; }
 records=$(cut -f3 "$FIREWALL_STATE_FILE" | paste -sd,)
 [[ $records == "dns-udp,dns-tcp" ]] || { echo "apply recorded pre-existing rules: $records" >&2; exit 1; }
@@ -1222,6 +1285,7 @@ run_isolated "$TEST_TMP/preexisting-driver.sh"
 pass "rules that existed before start are never claimed or removed"
 
 reset_firewall_fixture
+touch "$PROFILE_STATE"
 cat >"$UFW_STATE" <<'RULES'
 allow in on wlan2 proto udp to any port 67 comment hotspot dhcp
 route allow in on wlan2 from 10.55.0.0/24
@@ -1230,7 +1294,7 @@ cp "$UFW_STATE" "$TEST_TMP/user-rules"
 cat >"$TEST_TMP/user-rules-driver.sh" <<'DRIVER'
 require_privileged() { :; }
 export UFW_SHOW_ALLOWED=1
-installed=$(firewall_apply wlan2 10.55.0.0/24)
+installed=$(firewall_apply)
 [[ $installed == $'dns-udp\ndns-tcp' ]] || { echo "apply reported installing: $installed" >&2; exit 1; }
 grep -qx 'allow in on wlan2 proto udp to any port 67 comment hotspot dhcp' "$UFW_STATE" ||
   { echo "apply relabeled the user's DHCP rule: $(<"$UFW_STATE")" >&2; exit 1; }
@@ -1265,13 +1329,14 @@ pass "hotspot actions are serialized"
 
 # A failed delete during rollback must not strand the rules after it.
 reset_firewall_fixture
+touch "$PROFILE_STATE"
 cat >"$TEST_TMP/rollback-continue-driver.sh" <<'DRIVER'
 require_privileged() { :; }
 HOTSPOT_STATE_DIR="$TEST_STATE_DIR"
 FIREWALL_STATE_FILE="$TEST_STATE_DIR/firewall.state"
 FORWARDING_STATE_FILE="$TEST_STATE_DIR/forwarding.state"
 export UFW_SHOW_ALLOWED=1
-firewall_apply wlan2 10.55.0.0/24 >/dev/null
+firewall_apply >/dev/null
 export UFW_FAIL_DELETE="port 67"
 if firewall_remove_installed_tags wlan2 10.55.0.0/24 dhcp dns-udp dns-tcp forward; then
   echo "rollback reported success with a failed delete" >&2; exit 1
@@ -1287,13 +1352,14 @@ pass "firewall rollback tries every rule past a failed delete"
 # UFW keeps its rules while disabled and restores them when re-enabled, so
 # releasing the hotspot removes them even with UFW off.
 reset_firewall_fixture
+touch "$PROFILE_STATE"
 cat >"$TEST_TMP/release-inactive-driver.sh" <<'DRIVER'
 require_privileged() { :; }
 HOTSPOT_STATE_DIR="$TEST_STATE_DIR"
 FIREWALL_STATE_FILE="$TEST_STATE_DIR/firewall.state"
 FORWARDING_STATE_FILE="$TEST_STATE_DIR/forwarding.state"
 export UFW_SHOW_ALLOWED=1
-firewall_apply wlan2 10.55.0.0/24 >/dev/null
+firewall_apply >/dev/null
 [[ -s $UFW_STATE ]] || { echo "fixture installed no rules" >&2; exit 1; }
 export UFW_ACTIVE=0
 hotspot_release
@@ -1314,7 +1380,7 @@ FORWARDING_STATE_FILE="$TEST_STATE_DIR/forwarding.state"
 (
   require_privileged() { :; }
   export UFW_SHOW_ALLOWED=1
-  firewall_apply wlan2 10.55.0.0/24 >/dev/null
+  firewall_apply >/dev/null
 )
 rm -f "$FIREWALL_STATE_FILE"
 stop
@@ -1383,6 +1449,7 @@ reset_firewall_fixture
 cat >"$TEST_TMP/start-limit-driver.sh" <<'DRIVER'
 # The stub parses as save_profile does and records the operands it ends up with.
 save_profile() { parse_hotspot_args "$@"; printf '%s\n' "${#HOTSPOT_OPERANDS[@]}" "${HOTSPOT_OPERANDS[@]}" "save=$HOTSPOT_SAVE_DATA" >"$TEST_TMP/apply-args"; }
+host_prepare_ensure() { :; }
 firewall_ensure() { :; }
 forwarding_ensure() { :; }
 ipv4_forwarding_enabled() { :; }
@@ -1680,7 +1747,7 @@ run_isolated "$TEST_TMP/late-stop-driver.sh"
 pass "a stop that started before the shared lock existed takes it once it appears"
 
 
-# --- VPN / WARP bypass policy routing & single-prompt host-prepare ---
+# --- VPN / WARP bypass policy routing, egress scoping & zero-arg host-prepare ---
 : >"$UFW_STATE"
 : >"$UFW_LOG"
 : >"$UFW_RULES_FILE"
@@ -1693,17 +1760,22 @@ printf '5270:\tfrom all lookup 52\n' >"$IP_RULE_STATE"
 printf 'configured\n' >"$PROFILE_STATE"
 export SAVED_INTERFACE="wlan2"
 export GENERAL_DEVICE="wlan2"
+export MAIN_DEFAULT_ROUTE="default via 192.168.1.1 dev eth0 proto dhcp"
 
 printf 'TestPass123\n' | OMARCHY_HOTSPOT_STATE_DIR="$STATE_DIR" PATH="$STUB_BIN:$PATH" bash "$ROOT/hotspot.sh" start -- "MyHotspot" "2.4"
 [[ $(grep -c . "$PRIVILEGED_LOG") == 1 ]] ||
   fail "start configures firewall, forwarding, and VPN bypass in a single privileged step" "$(<"$PRIVILEGED_LOG")"
-grep -q ' host-prepare wlan2 10.55.0.0/24 1 1 1$' "$PRIVILEGED_LOG" ||
-  fail "host-prepare receives firewall, forwarding, and routing flags" "$(<"$PRIVILEGED_LOG")"
-grep -q 'iif wlan2 lookup main' "$IP_RULE_STATE" ||
-  fail "start installs priority-1 VPN bypass rule when policy routing is active" "$(<"$IP_RULE_STATE")"
+grep -q ' host-prepare$' "$PRIVILEGED_LOG" ||
+  fail "host-prepare takes zero caller-supplied arguments" "$(<"$PRIVILEGED_LOG")"
+grep -q 'route allow in on wlan2 out on eth0 from 10.55.0.0/24 comment omarchy-hotspot:forward' "$UFW_STATE" ||
+  fail "start scopes UFW route allow to the detected upstream egress interface" "$(<"$UFW_STATE")"
+grep -q $'^wlan2\t10.55.0.0/24\tforward\teth0$' "$FIREWALL_STATE" ||
+  fail "firewall state records the egress interface for the forward rule" "$(<"$FIREWALL_STATE")"
+grep -q 'iif wlan2 lookup main proto 207' "$IP_RULE_STATE" ||
+  fail "start installs priority-1 owner-tagged VPN bypass rule when policy routing is active" "$(<"$IP_RULE_STATE")"
 [[ $(<"$ROUTING_STATE") == "wlan2" ]] ||
   fail "start records routing ownership for wlan2" "$(<"$ROUTING_STATE")"
-pass "start configures firewall, forwarding, and VPN bypass in one privileged step"
+pass "start configures egress-scoped firewall, forwarding, and owner-tagged VPN bypass in one zero-arg privileged step"
 
 : >"$PRIVILEGED_LOG"
 OMARCHY_HOTSPOT_STATE_DIR="$STATE_DIR" PATH="$STUB_BIN:$PATH" bash "$ROOT/hotspot.sh" stop
@@ -1711,11 +1783,32 @@ OMARCHY_HOTSPOT_STATE_DIR="$STATE_DIR" PATH="$STUB_BIN:$PATH" bash "$ROOT/hotspo
   fail "stop releases firewall, forwarding, and VPN bypass in one privileged step" "$(<"$PRIVILEGED_LOG")"
 ! grep -q 'iif wlan2 lookup main' "$IP_RULE_STATE" ||
   fail "stop removes the hotspot VPN bypass rule" "$(<"$IP_RULE_STATE")"
+! grep -q 'omarchy-hotspot:' "$UFW_STATE" ||
+  fail "stop removes egress-scoped hotspot UFW rules" "$(<"$UFW_STATE")"
 [[ ! -e $ROUTING_STATE ]] ||
   fail "stop clears routing ownership state"
-pass "stop removes the owned VPN bypass rule in one privileged step"
+pass "stop removes egress-scoped UFW rules and owned VPN bypass rule in one privileged step"
 
-# A pre-existing user policy rule at priority 1 is never deleted on stop.
+# H2: Lost routing.state and firewall.state still clean up owner-tagged rules
+# (proto 207 and egress-scoped omarchy-hotspot:forward) on stop!
+: >"$UFW_STATE"
+: >"$UFW_RULES_FILE"
+: >"$PRIVILEGED_LOG"
+: >"$IP_RULE_LOG"
+printf '0\n' >"$FORWARDING_STATE_VALUE"
+printf '5270:\tfrom all lookup 52\n' >"$IP_RULE_STATE"
+rm -f "$FIREWALL_STATE" "$FORWARDING_STATE" "$ROUTING_STATE" "$NMCLI_ACTIVE"
+printf 'TestPass123\n' | OMARCHY_HOTSPOT_STATE_DIR="$STATE_DIR" PATH="$STUB_BIN:$PATH" bash "$ROOT/hotspot.sh" start -- "MyHotspot" "2.4"
+rm -f "$ROUTING_STATE" "$FIREWALL_STATE"
+# Even if upstream egress disappeared before stop, lost-state recovery removes the scoped forward rule and proto 207 ip rule.
+MAIN_DEFAULT_ROUTE="" OMARCHY_HOTSPOT_STATE_DIR="$STATE_DIR" PATH="$STUB_BIN:$PATH" bash "$ROOT/hotspot.sh" stop
+! grep -q 'iif wlan2 lookup main proto 207' "$IP_RULE_STATE" ||
+  fail "stop removes owner-tagged proto 207 VPN bypass rule when routing.state is missing" "$(<"$IP_RULE_STATE")"
+! grep -q 'omarchy-hotspot:forward' "$UFW_STATE" ||
+  fail "stop removes egress-scoped UFW forward rule when firewall.state is missing" "$(<"$UFW_STATE")"
+pass "lost routing.state and firewall.state still recover owner-tagged bypass and egress-scoped UFW rules"
+
+# A pre-existing user policy rule at priority 1 (without proto 207) is never deleted on stop.
 : >"$UFW_STATE"
 : >"$UFW_RULES_FILE"
 : >"$PRIVILEGED_LOG"
@@ -1730,3 +1823,188 @@ OMARCHY_HOTSPOT_STATE_DIR="$STATE_DIR" PATH="$STUB_BIN:$PATH" bash "$ROOT/hotspo
 grep -q 'iif wlan2 lookup main' "$IP_RULE_STATE" ||
   fail "stop leaves a pre-existing user priority-1 rule intact" "$(<"$IP_RULE_STATE")"
 pass "pre-existing user VPN bypass rule is neither claimed nor removed on stop"
+
+# H3: VPN policy routing when table `main` has NO usable default route (e.g. Mullvad lockdown)
+# must NOT install a bogus bypass rule or claim VPN bypass succeeded.
+: >"$UFW_STATE"
+: >"$UFW_RULES_FILE"
+: >"$PRIVILEGED_LOG"
+: >"$IP_RULE_LOG"
+printf '0\n' >"$FORWARDING_STATE_VALUE"
+printf '5270:\tfrom all lookup 52\n' >"$IP_RULE_STATE"
+rm -f "$FIREWALL_STATE" "$FORWARDING_STATE" "$ROUTING_STATE" "$NMCLI_ACTIVE"
+MAIN_DEFAULT_ROUTE="" printf 'TestPass123\n' | MAIN_DEFAULT_ROUTE="" OMARCHY_HOTSPOT_STATE_DIR="$STATE_DIR" PATH="$STUB_BIN:$PATH" \
+  bash "$ROOT/hotspot.sh" start -- "MyHotspot" "2.4" >"$TEST_TMP/no-main-route.out" 2>"$TEST_TMP/no-main-route.err"
+! grep -q 'iif wlan2 lookup main' "$IP_RULE_STATE" ||
+  fail "start skips VPN bypass rule when table main has no usable default route" "$(<"$IP_RULE_STATE")"
+[[ ! -e $ROUTING_STATE ]] ||
+  fail "no routing ownership is claimed when table main has no usable default route"
+grep -q "table 'main' has no usable default route" "$TEST_TMP/no-main-route.err" ||
+  fail "missing main default route emits a clear warning" "$(<"$TEST_TMP/no-main-route.err")"
+diag_out=$(MAIN_DEFAULT_ROUTE="" OMARCHY_HOTSPOT_STATE_DIR="$STATE_DIR" PATH="$STUB_BIN:$PATH" bash "$ROOT/hotspot.sh" diagnose)
+grep -q "vpn bypass rule: unavailable" <<<"$diag_out" ||
+  fail "diagnose reports VPN bypass unavailable when table main has no default route" "$diag_out"
+# Direct routing_apply refuses when main has no default route
+cat >"$TEST_TMP/routing-no-default-driver.sh" <<'DRIVER'
+require_privileged() { :; }
+routing_apply
+DRIVER
+set +e
+routing_no_default_out=$(MAIN_DEFAULT_ROUTE="" run_isolated "$TEST_TMP/routing-no-default-driver.sh" 2>&1)
+routing_no_default_status=$?
+set -e
+(( routing_no_default_status != 0 )) || fail "routing_apply refuses when table main has no usable default route"
+[[ $routing_no_default_out == *"no usable default route"* ]] || fail "routing_apply explains missing default route" "$routing_no_default_out"
+pass "VPN bypass verifies table main has a usable default route before claiming success"
+
+# H1: resolve_hotspot_profile_scope rejects tampered profiles (wrong mode, wrong ipv4.method, 0.0.0.0/0, non-Wi-Fi iface)
+cat >"$TEST_TMP/scope-reject-driver.sh" <<'DRIVER'
+resolve_hotspot_profile_scope
+DRIVER
+for bad_case in "mode=infrastructure" "method=auto" "cidr=0.0.0.0/0" "iface=eth0"; do
+  set +e
+  case $bad_case in
+    mode=*) scope_out=$(PROFILE_MODE=infrastructure run_isolated "$TEST_TMP/scope-reject-driver.sh" 2>&1) ;;
+    method=*) scope_out=$(PROFILE_IPV4_METHOD=auto run_isolated "$TEST_TMP/scope-reject-driver.sh" 2>&1) ;;
+    cidr=*) scope_out=$(PROFILE_ADDRESS=0.0.0.0/0 run_isolated "$TEST_TMP/scope-reject-driver.sh" 2>&1) ;;
+    iface=*) scope_out=$(SAVED_INTERFACE=eth0 GENERAL_DEVICE=eth0 run_isolated "$TEST_TMP/scope-reject-driver.sh" 2>&1) ;;
+  esac
+  scope_status=$?
+  set -e
+  (( scope_status != 0 )) || fail "resolve_hotspot_profile_scope rejects $bad_case" "$scope_out"
+done
+pass "privileged scope resolution rejects non-AP mode, non-shared IPv4, 0.0.0.0/0, and non-Wi-Fi interfaces"
+
+# H2: dispatcher-down cleans up UFW, forwarding, and VPN bypass when AP goes down externally
+# (and skips without deadlocking while the shared lock is held by stop/apply).
+: >"$UFW_STATE"
+: >"$PRIVILEGED_LOG"
+: >"$IP_RULE_STATE"
+printf '0\n' >"$FORWARDING_STATE_VALUE"
+printf '5270:\tfrom all lookup 52\n' >"$IP_RULE_STATE"
+rm -f "$FIREWALL_STATE" "$FORWARDING_STATE" "$ROUTING_STATE" "$NMCLI_ACTIVE"
+MAIN_DEFAULT_ROUTE="default via 192.168.1.1 dev eth0" printf 'TestPass123\n' | \
+  MAIN_DEFAULT_ROUTE="default via 192.168.1.1 dev eth0" OMARCHY_HOTSPOT_STATE_DIR="$STATE_DIR" PATH="$STUB_BIN:$PATH" \
+  bash "$ROOT/hotspot.sh" start -- "MyHotspot" "2.4"
+# Hold the shared lock: dispatcher-down must return immediately without clearing live state.
+: >"$STATE_DIR/lock"
+exec {disp_lock}<"$STATE_DIR/lock"
+flock "$disp_lock"
+cat >"$TEST_TMP/dispatcher-driver.sh" <<'DRIVER'
+require_privileged() { :; }
+HOTSPOT_STATE_DIR="$TEST_STATE_DIR"
+FIREWALL_STATE_FILE="$TEST_STATE_DIR/firewall.state"
+FORWARDING_STATE_FILE="$TEST_STATE_DIR/forwarding.state"
+ROUTING_STATE_FILE="$TEST_STATE_DIR/routing.state"
+export UFW_SHOW_ALLOWED=1
+dispatcher_down
+DRIVER
+run_isolated "$TEST_TMP/dispatcher-driver.sh"
+[[ -s $UFW_STATE && $(<"$FORWARDING_STATE_VALUE") == 1 ]] ||
+  fail "dispatcher-down does not disturb host state while hotspot lock is held"
+exec {disp_lock}<&-
+# Release lock (simulating external nmcli connection down / radio-off): dispatcher-down cleans up everything.
+rm -f "$NMCLI_ACTIVE"
+run_isolated "$TEST_TMP/dispatcher-driver.sh"
+[[ ! -s $UFW_STATE ]] || fail "dispatcher-down removes UFW rules on external deactivation" "$(<"$UFW_STATE")"
+[[ $(<"$FORWARDING_STATE_VALUE") == 0 ]] || fail "dispatcher-down restores IPv4 forwarding on external deactivation"
+! grep -q 'iif wlan2 lookup main' "$IP_RULE_STATE" || fail "dispatcher-down removes VPN bypass rule on external deactivation"
+pass "NM dispatcher-down cleans up host state on external deactivation without deadlocking active operations"
+
+# H2: host_prepare EXIT trap rolls back partial UFW + forwarding if routing_apply fails
+: >"$UFW_STATE"
+: >"$IP_RULE_STATE"
+printf '0\n' >"$FORWARDING_STATE_VALUE"
+printf '5270:\tfrom all lookup 52\n' >"$IP_RULE_STATE"
+rm -f "$FIREWALL_STATE" "$FORWARDING_STATE" "$ROUTING_STATE"
+cat >"$TEST_TMP/host-prepare-trap-driver.sh" <<'DRIVER'
+require_privileged() { :; }
+HOTSPOT_STATE_DIR="$TEST_STATE_DIR"
+FIREWALL_STATE_FILE="$TEST_STATE_DIR/firewall.state"
+FORWARDING_STATE_FILE="$TEST_STATE_DIR/forwarding.state"
+ROUTING_STATE_FILE="$TEST_STATE_DIR/routing.state"
+export UFW_SHOW_ALLOWED=1
+export FAIL_ROUTING_ADD=1
+export MAIN_DEFAULT_ROUTE="default via 192.168.1.1 dev eth0"
+host_prepare
+DRIVER
+set +e
+trap_out=$(run_isolated "$TEST_TMP/host-prepare-trap-driver.sh" 2>&1)
+trap_status=$?
+set -e
+(( trap_status != 0 )) || fail "host_prepare fails when routing_apply fails"
+[[ ! -s $UFW_STATE ]] || fail "host_prepare EXIT trap rolls back UFW rules on failure" "$(<"$UFW_STATE")"
+[[ $(<"$FORWARDING_STATE_VALUE") == 0 ]] || fail "host_prepare EXIT trap restores forwarding on failure"
+[[ ! -e $FORWARDING_STATE ]] || fail "host_prepare EXIT trap clears forwarding state on failure"
+pass "host_prepare EXIT trap rolls back partial UFW and forwarding state on failure"
+
+# C1: Privilege boundary checks (untrusted helper rejected, user-writable plugin script guides install-helper,
+# and install-helper / uninstall-helper install & remove root-owned helper, NM dispatcher, and polkit files).
+if (( $(id -u) != 0 )); then
+  : >"$PRIVILEGED_LOG"
+  set +e
+  no_helper_out=$(OMARCHY_HOTSPOT_ALLOW_USER_HELPER=0 OMARCHY_HOTSPOT_PRIV_HELPER="$TEST_TMP/absent-helper" \
+    PATH="$STUB_BIN:$PATH" bash "$ROOT/hotspot.sh" release 2>&1)
+  no_helper_status=$?
+  set -e
+  (( no_helper_status != 0 )) || fail "unprivileged caller without installed root helper refuses to escalate user-writable script"
+  [[ $no_helper_out == *"install-helper"* ]] || fail "missing root helper guides user to install-helper" "$no_helper_out"
+  [[ ! -s $PRIVILEGED_LOG ]] || fail "missing root helper never invokes sudo/pkexec" "$(<"$PRIVILEGED_LOG")"
+
+  # Untrusted helper (symlink or user-owned) fails closed
+  ln -s "$ROOT/hotspot.sh" "$TEST_TMP/symlink-helper"
+  set +e
+  sym_helper_out=$(OMARCHY_HOTSPOT_ALLOW_USER_HELPER=1 OMARCHY_HOTSPOT_PRIV_HELPER="$TEST_TMP/symlink-helper" \
+    PATH="$STUB_BIN:$PATH" bash "$ROOT/hotspot.sh" release 2>&1)
+  sym_helper_status=$?
+  set -e
+  (( sym_helper_status != 0 )) || fail "symlinked privileged helper is refused"
+  [[ $sym_helper_out == *"untrusted privileged helper"* ]] || fail "symlinked helper error is explicit" "$sym_helper_out"
+
+  cp "$ROOT/hotspot.sh" "$TEST_TMP/user-owned-helper"
+  chmod 0755 "$TEST_TMP/user-owned-helper"
+  set +e
+  user_helper_out=$(OMARCHY_HOTSPOT_ALLOW_USER_HELPER=1 OMARCHY_HOTSPOT_PRIV_HELPER="$TEST_TMP/user-owned-helper" \
+    PATH="$STUB_BIN:$PATH" bash "$ROOT/hotspot.sh" release 2>&1)
+  user_helper_status=$?
+  set -e
+  (( user_helper_status != 0 )) || fail "non-root-owned privileged helper is refused"
+  [[ $user_helper_out == *"untrusted privileged helper"* ]] || fail "non-root helper error is explicit" "$user_helper_out"
+  pass "privileged_run refuses user-writable scripts and untrusted helper paths"
+fi
+
+if unshare --user --map-root-user true 2>/dev/null; then
+  INSTALL_ROOT="$TEST_TMP/install-root"
+  cat >"$TEST_TMP/install-helper-driver.sh" <<'DRIVER'
+HOTSPOT_STATE_DIR="$INSTALL_ROOT/var/lib/omarchy/hotspot"
+PRIV_HELPER_PATH="$INSTALL_ROOT/usr/local/libexec/omarchy-hotspot-priv"
+NM_DISPATCHER_PATH="$INSTALL_ROOT/etc/NetworkManager/dispatcher.d/90-omarchy-hotspot"
+POLKIT_POLICY_PATH="$INSTALL_ROOT/usr/share/polkit-1/actions/io.omarchy.hotspot.policy"
+POLKIT_RULE_PATH="$INSTALL_ROOT/etc/polkit-1/rules.d/90-omarchy-hotspot.rules"
+install_helper >/dev/null
+[[ -f $PRIV_HELPER_PATH && ! -L $PRIV_HELPER_PATH && -x $PRIV_HELPER_PATH ]]
+[[ $(stat -c %a "$PRIV_HELPER_PATH") == "755" ]]
+[[ -f $NM_DISPATCHER_PATH && ! -L $NM_DISPATCHER_PATH && -x $NM_DISPATCHER_PATH ]]
+[[ $(stat -c %a "$NM_DISPATCHER_PATH") == "755" ]]
+grep -Fq "$PRIV_HELPER_PATH" "$NM_DISPATCHER_PATH"
+grep -Fq 'pre-down | down' "$NM_DISPATCHER_PATH"
+[[ -f $POLKIT_POLICY_PATH && $(stat -c %a "$POLKIT_POLICY_PATH") == "644" ]]
+grep -Fq "<annotate key=\"org.freedesktop.policykit.exec.path\">$PRIV_HELPER_PATH</annotate>" "$POLKIT_POLICY_PATH"
+[[ -f $POLKIT_RULE_PATH && $(stat -c %a "$POLKIT_RULE_PATH") == "644" ]]
+grep -Fq "action.lookup(\"program\") === \"$PRIV_HELPER_PATH\"" "$POLKIT_RULE_PATH"
+# Verify resolve_priv_helper prefers the installed root-owned helper
+[[ $(resolve_priv_helper) == "$PRIV_HELPER_PATH" ]]
+# Verify uninstall-helper removes all four artifacts cleanly
+uninstall_helper >/dev/null
+[[ ! -e $PRIV_HELPER_PATH && ! -e $NM_DISPATCHER_PATH && ! -e $POLKIT_POLICY_PATH && ! -e $POLKIT_RULE_PATH ]]
+DRIVER
+  set +e
+  install_out=$(unshare --user --map-root-user env INSTALL_ROOT="$INSTALL_ROOT" PATH="$STUB_BIN:$PATH" \
+    bash -c 'source "$1"; source "$2"' _ "$FUNCTIONS" "$TEST_TMP/install-helper-driver.sh" 2>&1)
+  install_status=$?
+  set -e
+  (( install_status == 0 )) || fail "install-helper and uninstall-helper manage helper, dispatcher, and polkit files" "$install_out"
+  pass "install-helper and uninstall-helper install/remove root-owned helper, NM dispatcher, and scoped polkit policy/rule"
+else
+  skip "no unprivileged user namespace; skipping install-helper/uninstall-helper test"
+fi

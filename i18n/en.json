@@ -7,6 +7,7 @@
   "network.hideHotspotSettings": "Hide hotspot settings",
   "network.hotspot": "HOTSPOT",
   "network.hotspotActive": "HOTSPOT ACTIVE",
+  "network.hotspotActionTimedOut": "Timed out",
   "network.hotspotApplyFailed": "Failed to apply hotspot",
   "network.hotspotApplyFailedDiagnose": "Failed to apply hotspot (run `%1` for details)",
   "network.hotspotApplyFailedReason": "Failed to apply hotspot: %1",
@@ -15,6 +16,7 @@
     "other": "%1 devices"
   },
   "network.hotspotName": "Hotspot name (SSID)",
+  "network.hotspotNameInvalid": "Hotspot name must be 1-32 bytes without control characters",
   "network.hotspotNameRequired": "Enter a hotspot name",
   "network.hotspotNoUpstream": "No wired or tethered upstream — clients will connect with no internet.",
   "network.hotspotNotConfigured": "NOT CONFIGURED",
@@ -32,6 +34,7 @@
     "one": "%1 · %2GHz · %3 CLIENT/%4",
     "other": "%1 · %2GHz · %3 CLIENTS/%4"
   },
+  "network.hotspotPasswordInvalid": "Password must use printable ASCII characters",
   "network.hotspotPasswordPlaceholder": "Password (8+ characters)",
   "network.hotspotPasswordTooLong": "Password can't exceed 63 characters",
   "network.hotspotPasswordTooShort": "Password needs 8+ characters",

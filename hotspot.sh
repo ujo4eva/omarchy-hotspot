@@ -2,7 +2,7 @@
 
 # omarchy:summary=Share this machine's internet as a Wi-Fi access point (hotspot)
 # omarchy:group=network
-# omarchy:args=<status|start|stop|toggle|qr|apply|setup|teardown|alias-set|alias-remove|diagnose|generate-password> [ssid] [band] [--save-data=auto|always|never] [--security=wpa2|mixed|wpa3]
+# omarchy:args=<status|secret|start|stop|toggle|qr|apply|setup|teardown|install-helper|uninstall-helper|alias-set|alias-remove|diagnose|generate-password> [ssid] [band] [--save-data=auto|always|never] [--security=wpa2|mixed|wpa3]
 # omarchy:examples=omarchy hotspot status | omarchy hotspot toggle | omarchy hotspot apply MyWifi 2.4 | omarchy hotspot apply MyWifi 2.4 --save-data=always | omarchy hotspot apply MyWifi 2.4 --security=wpa3 | omarchy hotspot diagnose
 
 # Drives NetworkManager's shared-mode AP profile so other devices can join
@@ -10,26 +10,41 @@
 # the single source of truth for the credentials (SSID, band, passphrase);
 # nothing is stored in a sidecar config file, so there is no plaintext secret
 # outside the root-owned profile. `apply` writes the profile, and restarts the
-# AP only if it is already up; `start` writes it and brings the AP up. `setup` installs the
-# firewall rules a shared connection needs and runs lazily on first start
-# (privileged via sudo/pkexec); `teardown` reverses it.
+# AP only if it is already up; `start` writes it and brings the AP up. `setup`
+# installs the firewall rules a shared connection needs and runs lazily on
+# first start through the root-owned privileged helper installed via
+# `install-helper`; `teardown` reverses it.
 
 set -euo pipefail
 
 PROFILE="omarchy-hotspot"
 DEFAULT_SHARED_ADDRESS="10.42.0.1/24"
 UFW_OWNER="omarchy-hotspot"
+PRIV_HELPER_DEFAULT="/usr/local/libexec/omarchy-hotspot-priv"
+NM_DISPATCHER_DEFAULT="/etc/NetworkManager/dispatcher.d/90-omarchy-hotspot"
+POLKIT_POLICY_DEFAULT="/usr/share/polkit-1/actions/io.omarchy.hotspot.policy"
+POLKIT_RULE_DEFAULT="/etc/polkit-1/rules.d/90-omarchy-hotspot.rules"
 SCRIPT_PATH=$(readlink -f "${BASH_SOURCE[0]}")
-if (( EUID == 0 )) || [[ $SCRIPT_PATH == /usr/share/omarchy/bin/* ]]; then
+if (( EUID == 0 )) || [[ $SCRIPT_PATH == /usr/share/omarchy/bin/* || $SCRIPT_PATH == "$PRIV_HELPER_DEFAULT" ]]; then
   UFW_RULES_FILE="/etc/ufw/user.rules"
   HOTSPOT_STATE_DIR="/var/lib/omarchy/hotspot"
   HOTSPOT_LOCK_FILE=""
   HOTSPOT_LOCK_WAIT=30
+  PRIV_HELPER_PATH="$PRIV_HELPER_DEFAULT"
+  NM_DISPATCHER_PATH="$NM_DISPATCHER_DEFAULT"
+  POLKIT_POLICY_PATH="$POLKIT_POLICY_DEFAULT"
+  POLKIT_RULE_PATH="$POLKIT_RULE_DEFAULT"
+  ALLOW_USER_HELPER=0
 else
   UFW_RULES_FILE="${OMARCHY_HOTSPOT_UFW_RULES:-/etc/ufw/user.rules}"
   HOTSPOT_STATE_DIR="${OMARCHY_HOTSPOT_STATE_DIR:-/var/lib/omarchy/hotspot}"
   HOTSPOT_LOCK_FILE="${OMARCHY_HOTSPOT_LOCK_FILE:-}"
   HOTSPOT_LOCK_WAIT="${OMARCHY_HOTSPOT_LOCK_WAIT:-30}"
+  PRIV_HELPER_PATH="${OMARCHY_HOTSPOT_PRIV_HELPER:-$PRIV_HELPER_DEFAULT}"
+  NM_DISPATCHER_PATH="${OMARCHY_HOTSPOT_NM_DISPATCHER:-$NM_DISPATCHER_DEFAULT}"
+  POLKIT_POLICY_PATH="${OMARCHY_HOTSPOT_POLKIT_POLICY:-$POLKIT_POLICY_DEFAULT}"
+  POLKIT_RULE_PATH="${OMARCHY_HOTSPOT_POLKIT_RULE:-$POLKIT_RULE_DEFAULT}"
+  ALLOW_USER_HELPER="${OMARCHY_HOTSPOT_ALLOW_USER_HELPER:-0}"
 fi
 # Marks a save the running AP has not picked up yet (see apply).
 if (( EUID == 0 )); then
@@ -43,6 +58,9 @@ FIREWALL_STATE_FILE="$HOTSPOT_STATE_DIR/firewall.state"
 FORWARDING_STATE_FILE="$HOTSPOT_STATE_DIR/forwarding.state"
 ROUTING_STATE_FILE="$HOTSPOT_STATE_DIR/routing.state"
 ROUTING_PRIORITY="1"
+# Unassigned rt_protos tag marking VPN bypass rules owned by omarchy-hotspot so
+# lost state files can still be recovered without touching user-authored rules.
+ROUTING_PROTO="207"
 FIREWALL_TAGS=(dhcp dns-udp dns-tcp forward)
 HOTSPOT_SHARED_LOCK_NAME="lock"
 HOTSPOT_ROUTING_ADDED_IFACE=""
@@ -56,6 +74,44 @@ self_path() {
   printf '%s\n' "$SCRIPT_PATH"
 }
 
+# Verify a file is a regular non-symlink owned by root and not writable by
+# group or others.
+path_root_owned_safe() {
+  local target=$1 mode
+  [[ -f $target && ! -L $target ]] || return 1
+  [[ $(stat -c %u -- "$target") == "0" ]] || return 1
+  mode=$(stat -c %a -- "$target")
+  (( (8#$mode & 022) == 0 )) || return 1
+}
+
+priv_helper_trusted() {
+  local target=$1
+  [[ -x $target ]] || return 1
+  path_root_owned_safe "$target"
+}
+
+# Resolve which executable to escalate to: prefer the root-owned helper when
+# installed (failing closed if that path was tampered with), fall back to a
+# root-owned self_path (e.g. /usr/share/omarchy/bin), and refuse user-writable
+# plugin scripts unless the non-root test override is enabled.
+resolve_priv_helper() {
+  if [[ -e $PRIV_HELPER_PATH || -L $PRIV_HELPER_PATH ]]; then
+    priv_helper_trusted "$PRIV_HELPER_PATH" ||
+      fail "refusing to run untrusted privileged helper: $PRIV_HELPER_PATH"
+    printf '%s\n' "$PRIV_HELPER_PATH"
+    return 0
+  fi
+  if priv_helper_trusted "$SCRIPT_PATH"; then
+    printf '%s\n' "$SCRIPT_PATH"
+    return 0
+  fi
+  if (( EUID != 0 && ALLOW_USER_HELPER == 1 )); then
+    printf '%s\n' "$SCRIPT_PATH"
+    return 0
+  fi
+  fail "privileged helper not installed; run once: sudo $(self_path) install-helper"
+}
+
 # A terminal to type a password in: stdin may carry the hotspot password from
 # a pipe while the user still sits at a terminal, and sudo prompts on the
 # terminal itself, so either end being one counts.
@@ -64,6 +120,17 @@ has_terminal() {
 }
 
 require_root() {
+  (( EUID == 0 )) && return
+  local helper
+  helper=$(resolve_priv_helper)
+  if has_terminal; then
+    exec sudo "$helper" "$@"
+  else
+    exec pkexec "$helper" "$@"
+  fi
+}
+
+require_root_bootstrap() {
   (( EUID == 0 )) && return
   if has_terminal; then
     exec sudo "$(self_path)" "$@"
@@ -74,6 +141,8 @@ require_root() {
 
 require_privileged() {
   (( EUID == 0 )) || fail "firewall rules need root"
+  path_root_owned_safe "$SCRIPT_PATH" ||
+    fail "refusing to run privileged operation from untrusted script: $SCRIPT_PATH"
 }
 
 nm_get() {
@@ -331,6 +400,75 @@ profile_secret() {
     connection show "$PROFILE" 2>/dev/null | head -n 1 || true
 }
 
+# Dedicated secret retrieval so periodic status polling never carries the PSK.
+secret() {
+  profile_configured || return 0
+  profile_secret
+}
+
+# Strip ASCII control characters (including LF, CR, TAB) so an externally
+# modified NM field can never forge extra key\tvalue lines in `status`.
+sanitize_status_value() {
+  printf '%s' "$1" | LC_ALL=C tr -d '\000-\037\177'
+}
+
+# 802.11 SSIDs are 1..32 UTF-8 octets with no ASCII control characters.
+valid_hotspot_ssid() {
+  local ssid=$1
+  local LC_ALL=C
+  (( ${#ssid} >= 1 && ${#ssid} <= 32 )) || return 1
+  [[ $ssid != *[[:cntrl:]]* ]] || return 1
+}
+
+# WPA2/WPA3 ASCII passphrases are 8..63 printable ASCII octets (0x20..0x7E).
+valid_hotspot_password() {
+  local password=$1
+  local LC_ALL=C
+  (( ${#password} >= 8 && ${#password} <= 63 )) || return 1
+  [[ $password =~ ^[[:print:]]+$ ]] || return 1
+  [[ $password != *[[:cntrl:]]* ]] || return 1
+}
+
+# Quote a value for `nmcli connection edit` (`nmc_string_to_arg_array`), where
+# double quotes group whitespace and `\` escapes `\` and `"`.
+nmcli_editor_quote() {
+  local value=$1
+  value=${value//\\/\\\\}
+  value=${value//\"/\\\"}
+  printf '"%s"' "$value"
+}
+
+write_profile_psk() {
+  local password=$1 quoted
+  quoted=$(nmcli_editor_quote "$password")
+  printf 'set wifi-sec.psk %s\nsave\nquit\n' "$quoted" |
+    nmcli connection edit "$PROFILE" >/dev/null 2>&1
+}
+
+# Upstream egress interface from routing table `main`'s default route (excluding
+# the AP interface itself). Ignores blackhole/unreachable/prohibit defaults.
+upstream_egress_iface() {
+  local ap_dev=${1:-} dev
+  dev=$(ip -4 route show table main default 2>/dev/null | awk '
+    $1 == "default" {
+      for (i = 2; i <= NF; i++) {
+        if ($i == "dev" && i + 1 <= NF) {
+          print $(i + 1)
+          exit
+        }
+      }
+    }
+  ') || true
+  [[ -n $dev && $dev != "$ap_dev" ]] || return 0
+  firewall_iface_valid "$dev" || return 0
+  printf '%s\n' "$dev"
+}
+
+main_has_default_route() {
+  local ap_dev=${1:-}
+  [[ -n $(upstream_egress_iface "$ap_dev") ]]
+}
+
 upstream_type() {
   local dev
   dev=$(ip route get 1.1.1.1 2>/dev/null | awk '{ for (i = 1; i <= NF; i++) if ($i == "dev") { print $(i + 1); exit } }') || true
@@ -412,7 +550,7 @@ alias_store_rewrite() {
   local skip=${1:-} alias=${2:-} directory temporary existing_mac existing_alias
   directory=$(dirname "$(alias_file)")
   mkdir -p "$directory" || return 1
-  temporary=$(mktemp "$(alias_file).XXXXXX") || return 1
+  temporary=$(umask 077; mktemp "$(alias_file).XXXXXX") || return 1
   if ! chmod 0600 "$temporary"; then
     rm -f "$temporary"
     return 1
@@ -523,7 +661,7 @@ station_list() {
 }
 
 status() {
-  local capable=0 active=0 configured=0 iface ssid band password freq ip clients upstream
+  local capable=0 active=0 configured=0 iface ssid band freq ip clients upstream
   local client_list client_count bands save_data="auto" security="mixed" aliases max_clients applied save_data_on_air="" security_on_air=""
 
   # Without NetworkManager there is no AP to offer, but the panel still
@@ -535,7 +673,6 @@ status() {
 
   ssid=""
   band=""
-  password=""
   freq=""
   ip=""
   clients="[]"
@@ -548,11 +685,11 @@ status() {
   if ((capable)); then
     upstream=$(upstream_type)
     bands=$(ap_bands "$iface")
-    # The profile is the single source of truth; these ride along so the
-    # panel can repopulate its editable fields after a restart.
+    # The profile is the single source of truth; non-secret fields ride along so
+    # the panel can repopulate its editable fields after a restart. The PSK is
+    # intentionally omitted here and fetched on demand via `secret`.
     ssid=$(profile_ssid)
     band=$(profile_band)
-    password=$(profile_secret)
     if ((configured)); then
       save_data=$(profile_save_data)
       security=$(profile_security)
@@ -588,18 +725,17 @@ status() {
   fi
 
   printf 'ap_capable\t%d\n' "$capable"
-  printf 'ap_bands\t%s\n' "$bands"
+  printf 'ap_bands\t%s\n' "$(sanitize_status_value "$bands")"
   printf 'active\t%d\n' "$active"
   printf 'configured\t%d\n' "$configured"
-  printf 'iface\t%s\n' "$iface"
-  printf 'ssid\t%s\n' "$ssid"
-  printf 'band\t%s\n' "$band"
-  printf 'password\t%s\n' "$password"
-  printf 'freq\t%s\n' "$freq"
-  printf 'ip\t%s\n' "$ip"
+  printf 'iface\t%s\n' "$(sanitize_status_value "$iface")"
+  printf 'ssid\t%s\n' "$(sanitize_status_value "$ssid")"
+  printf 'band\t%s\n' "$(sanitize_status_value "$band")"
+  printf 'freq\t%s\n' "$(sanitize_status_value "$freq")"
+  printf 'ip\t%s\n' "$(sanitize_status_value "$ip")"
   printf 'client_count\t%d\n' "$client_count"
-  printf 'clients\t%s\n' "$clients"
-  printf 'max_clients\t%s\n' "$max_clients"
+  printf 'clients\t%s\n' "$(sanitize_status_value "$clients")"
+  printf 'max_clients\t%s\n' "$(sanitize_status_value "$max_clients")"
   # A save the running AP has not picked up: the saved name and password
   # here are not what is on air until a retried save restarts it.
   if ((active)) && hotspot_pending; then
@@ -607,11 +743,11 @@ status() {
   else
     printf 'pending\t0\n'
   fi
-  printf 'upstream\t%s\n' "$upstream"
-  printf 'save_data\t%s\n' "$save_data"
-  printf 'security\t%s\n' "$security"
-  printf 'save_data_on_air\t%s\n' "$save_data_on_air"
-  printf 'security_on_air\t%s\n' "$security_on_air"
+  printf 'upstream\t%s\n' "$(sanitize_status_value "$upstream")"
+  printf 'save_data\t%s\n' "$(sanitize_status_value "$save_data")"
+  printf 'security\t%s\n' "$(sanitize_status_value "$security")"
+  printf 'save_data_on_air\t%s\n' "$(sanitize_status_value "$save_data_on_air")"
+  printf 'security_on_air\t%s\n' "$(sanitize_status_value "$security_on_air")"
 }
 
 nft_firewall_active() {
@@ -764,12 +900,40 @@ firewall_scope_valid() {
   [[ $subnet =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}/([0-9]|[12][0-9]|3[0-2])$ ]] || return 1
   network=${subnet%%/*}
   prefix=${subnet##*/}
+  # Reject catch-all or host-only CIDRs such as 0.0.0.0/0 or /32.
+  (( 10#$prefix >= 8 && 10#$prefix <= 30 )) || return 1
   IFS=. read -r -a octets <<<"$network"
   (( ${#octets[@]} == 4 )) || return 1
   for octet in "${octets[@]}"; do
     [[ -n $octet && $octet != *[!0-9]* ]] || return 1
     (( 10#$octet <= 255 )) || return 1
   done
+  [[ $network != "0.0.0.0" ]] || return 1
+}
+
+# Authoritative hotspot scope resolved directly from NetworkManager so
+# privileged verbs never trust caller-supplied interface names or CIDRs.
+# Sets HOTSPOT_RESOLVED_IFACE and HOTSPOT_RESOLVED_SUBNET.
+resolve_hotspot_profile_scope() {
+  local mode method iface subnet
+  HOTSPOT_RESOLVED_IFACE=""
+  HOTSPOT_RESOLVED_SUBNET=""
+  profile_configured || fail "hotspot profile '$PROFILE' is not configured"
+  mode=$(nm_get 802-11-wireless.mode connection show "$PROFILE" | head -n 1)
+  [[ $mode == "ap" ]] || fail "hotspot profile '$PROFILE' is not in AP mode (got '${mode:-none}')"
+  method=$(nm_get ipv4.method connection show "$PROFILE" | head -n 1)
+  [[ $method == "shared" ]] || fail "hotspot profile '$PROFILE' is not using shared IPv4 mode (got '${method:-none}')"
+  iface=$(recorded_iface)
+  if [[ -z $iface ]]; then
+    iface=$(ap_iface)
+  fi
+  [[ -n $iface ]] || fail "no Wi-Fi interface configured for hotspot profile '$PROFILE'"
+  firewall_iface_valid "$iface" || fail "invalid hotspot interface '$iface'"
+  wifi_device_present "$iface" || fail "hotspot interface '$iface' is not a present Wi-Fi device"
+  subnet=$(shared_subnet) || fail "invalid hotspot shared subnet"
+  firewall_scope_valid "$iface" "$subnet" || fail "invalid hotspot firewall scope ($iface $subnet)"
+  HOTSPOT_RESOLVED_IFACE=$iface
+  HOTSPOT_RESOLVED_SUBNET=$subnet
 }
 
 firewall_tag_valid() {
@@ -820,25 +984,33 @@ hotspot_state_file_usable() {
 }
 
 firewall_state_records() {
-  local iface="" subnet="" tag="" extra="" key
+  local iface="" subnet="" tag="" egress="" extra="" key
   local -A seen=()
   [[ -e $FIREWALL_STATE_FILE || -L $FIREWALL_STATE_FILE ]] || return 0
   hotspot_state_file_usable "$FIREWALL_STATE_FILE" "invalid hotspot firewall state file"
-  while IFS=$'\t' read -r iface subnet tag extra || [[ -n ${iface}${subnet}${tag}${extra} ]]; do
+  while IFS=$'\t' read -r iface subnet tag egress extra || [[ -n ${iface}${subnet}${tag}${egress}${extra} ]]; do
     [[ -z $extra && -n $tag ]] || fail "invalid hotspot firewall state record"
     firewall_scope_valid "$iface" "$subnet" && firewall_tag_valid "$tag" ||
       fail "invalid hotspot firewall state record"
-    key="$iface"$'\t'"$subnet"$'\t'"$tag"
+    if [[ -n $egress ]]; then
+      [[ $tag == "forward" ]] && firewall_iface_valid "$egress" ||
+        fail "invalid hotspot firewall state record"
+    fi
+    key="$iface"$'\t'"$subnet"$'\t'"$tag"$'\t'"$egress"
     [[ -z ${seen["$key"]:-} ]] || fail "invalid hotspot firewall state record"
     seen["$key"]=1
-    printf '%s\t%s\t%s\n' "$iface" "$subnet" "$tag"
+    if [[ -n $egress ]]; then
+      printf '%s\t%s\t%s\t%s\n' "$iface" "$subnet" "$tag" "$egress"
+    else
+      printf '%s\t%s\t%s\n' "$iface" "$subnet" "$tag"
+    fi
   done <"$FIREWALL_STATE_FILE"
 }
 
 firewall_state_text_has() {
-  local state=$1 wanted_iface=$2 wanted_subnet=$3 wanted_tag=$4 iface subnet tag
-  while IFS=$'\t' read -r iface subnet tag; do
-    if [[ $iface == "$wanted_iface" && $subnet == "$wanted_subnet" && $tag == "$wanted_tag" ]]; then
+  local state=$1 wanted_iface=$2 wanted_subnet=$3 wanted_tag=$4 wanted_egress=${5:-} iface subnet tag egress
+  while IFS=$'\t' read -r iface subnet tag egress; do
+    if [[ $iface == "$wanted_iface" && $subnet == "$wanted_subnet" && $tag == "$wanted_tag" && ${egress:-} == "$wanted_egress" ]]; then
       return 0
     fi
   done <<<"$state"
@@ -846,10 +1018,11 @@ firewall_state_text_has() {
 }
 
 firewall_state_rewrite() {
-  local action=$1 iface=$2 subnet=$3
-  shift 3
-  local current tmp tag next current_iface current_subnet current_tag
+  local action=$1 iface=$2 subnet=$3 egress=$4
+  shift 4
+  local current tmp tag tag_egress next current_iface current_subnet current_tag current_egress line
   firewall_scope_valid "$iface" "$subnet" || return 1
+  [[ -z $egress ]] || firewall_iface_valid "$egress" || return 1
   hotspot_state_prepare
   current=$(firewall_state_records) || return 1
   tmp=$(mktemp "$HOTSPOT_STATE_DIR/.firewall.state.XXXXXX") || return 1
@@ -858,20 +1031,31 @@ firewall_state_rewrite() {
   fi
   for tag in "$@"; do
     firewall_tag_valid "$tag" || { rm -f "$tmp"; return 1; }
+    tag_egress=""
+    [[ $tag == "forward" ]] && tag_egress=$egress
+    if [[ -n $tag_egress ]]; then
+      line="$iface"$'\t'"$subnet"$'\t'"$tag"$'\t'"$tag_egress"
+    else
+      line="$iface"$'\t'"$subnet"$'\t'"$tag"
+    fi
     if [[ $action == "add" ]]; then
-      if ! firewall_state_text_has "$current" "$iface" "$subnet" "$tag"; then
-        printf '%s\t%s\t%s\n' "$iface" "$subnet" "$tag" >>"$tmp" || { rm -f "$tmp"; return 1; }
+      if ! firewall_state_text_has "$current" "$iface" "$subnet" "$tag" "$tag_egress"; then
+        printf '%s\n' "$line" >>"$tmp" || { rm -f "$tmp"; return 1; }
         if [[ -z $current ]]; then
-          current="$iface"$'\t'"$subnet"$'\t'"$tag"
+          current="$line"
         else
-          current+=$'\n'"$iface"$'\t'"$subnet"$'\t'"$tag"
+          current+=$'\n'"$line"
         fi
       fi
-    elif firewall_state_text_has "$current" "$iface" "$subnet" "$tag"; then
+    elif firewall_state_text_has "$current" "$iface" "$subnet" "$tag" "$tag_egress"; then
       next=""
-      while IFS=$'\t' read -r current_iface current_subnet current_tag; do
-        if [[ $current_iface != "$iface" || $current_subnet != "$subnet" || $current_tag != "$tag" ]]; then
-          next+="${current_iface}"$'\t'"${current_subnet}"$'\t'"${current_tag}"$'\n'
+      while IFS=$'\t' read -r current_iface current_subnet current_tag current_egress; do
+        if [[ $current_iface != "$iface" || $current_subnet != "$subnet" || $current_tag != "$tag" || ${current_egress:-} != "$tag_egress" ]]; then
+          if [[ -n ${current_egress:-} ]]; then
+            next+="${current_iface}"$'\t'"${current_subnet}"$'\t'"${current_tag}"$'\t'"${current_egress}"$'\n'
+          else
+            next+="${current_iface}"$'\t'"${current_subnet}"$'\t'"${current_tag}"$'\n'
+          fi
         fi
       done <<<"$current"
       : >"$tmp" || { rm -f "$tmp"; return 1; }
@@ -886,15 +1070,23 @@ firewall_state_rewrite() {
 }
 
 firewall_state_add_tags() {
-  local iface=$1 subnet=$2
+  local iface=$1 subnet=$2 egress=""
   shift 2
-  firewall_state_rewrite add "$iface" "$subnet" "$@"
+  if [[ ${1:-} == --egress=* ]]; then
+    egress=${1#--egress=}
+    shift
+  fi
+  firewall_state_rewrite add "$iface" "$subnet" "$egress" "$@"
 }
 
 firewall_state_remove_tags() {
-  local iface=$1 subnet=$2
+  local iface=$1 subnet=$2 egress=""
   shift 2
-  firewall_state_rewrite remove "$iface" "$subnet" "$@"
+  if [[ ${1:-} == --egress=* ]]; then
+    egress=${1#--egress=}
+    shift
+  fi
+  firewall_state_rewrite remove "$iface" "$subnet" "$egress" "$@"
 }
 
 firewall_tag_comment() {
@@ -906,13 +1098,19 @@ firewall_tag_comment() {
 }
 
 firewall_expected_rule() {
-  local iface=$1 subnet=$2 tag=$3 comment
+  local iface=$1 subnet=$2 tag=$3 egress=${4:-} comment
   comment=$(firewall_tag_comment "$tag") || return 1
   case "$tag" in
     dhcp) printf "ufw allow in on %s to any port 67 proto udp comment '%s'\n" "$iface" "$comment" ;;
     dns-udp) printf "ufw allow in on %s from %s to any port 53 proto udp comment '%s'\n" "$iface" "$subnet" "$comment" ;;
     dns-tcp) printf "ufw allow in on %s from %s to any port 53 proto tcp comment '%s'\n" "$iface" "$subnet" "$comment" ;;
-    forward) printf "ufw route allow in on %s from %s comment '%s'\n" "$iface" "$subnet" "$comment" ;;
+    forward)
+      if [[ -n $egress ]]; then
+        printf "ufw route allow in on %s out on %s from %s comment '%s'\n" "$iface" "$egress" "$subnet" "$comment"
+      else
+        printf "ufw route allow in on %s from %s comment '%s'\n" "$iface" "$subnet" "$comment"
+      fi
+      ;;
   esac
 }
 
@@ -925,8 +1123,8 @@ firewall_rule_present() {
 }
 
 firewall_tag_present() {
-  local rules=$1 iface=$2 subnet=$3 tag=$4 expected
-  expected=$(firewall_expected_rule "$iface" "$subnet" "$tag") || return 1
+  local rules=$1 iface=$2 subnet=$3 tag=$4 egress=${5:-} expected
+  expected=$(firewall_expected_rule "$iface" "$subnet" "$tag" "$egress") || return 1
   firewall_rule_present "$rules" "$expected"
 }
 
@@ -934,8 +1132,8 @@ firewall_tag_present() {
 # only by comment as the same rule: adding ours would relabel the user's rule
 # and a later delete would remove it.
 firewall_tag_equivalent_present() {
-  local rules=$1 iface=$2 subnet=$3 tag=$4 expected line
-  expected=$(firewall_expected_rule "$iface" "$subnet" "$tag") || return 1
+  local rules=$1 iface=$2 subnet=$3 tag=$4 egress=${5:-} expected line
+  expected=$(firewall_expected_rule "$iface" "$subnet" "$tag" "$egress") || return 1
   expected=${expected% comment *}
   while IFS= read -r line; do
     [[ ${line% comment *} != "$expected" ]] || return 0
@@ -951,17 +1149,18 @@ firewall_rules_file() {
 firewall_rules_file_tag_present() {
   # Only a rule under this hotspot's own owner comment counts: ownership of
   # a rule under any other comment would belong to its author.
-  firewall_rules_file_match "$2" "$3" "$4" 1
+  firewall_rules_file_match "$1" "$2" "$3" "$4" 1 "${5:-}"
 }
 
 # The same effect under any comment, or none: the user may have added an
 # equivalent rule before the hotspot ever ran.
 firewall_rules_file_tag_equivalent() {
-  firewall_rules_file_match "$2" "$3" "$4" 0
+  firewall_rules_file_match "$1" "$2" "$3" "$4" 0 "${5:-}"
 }
 
 firewall_rules_file_match() {
-  local iface=$1 subnet=$2 tag=$3 owner_only=$4 comment protocol="" port="" chain="ufw-user-input" need_source=0
+  local rules_text=$1 iface=$2 subnet=$3 tag=$4 owner_only=$5 egress=${6:-}
+  local comment protocol="" port="" chain="ufw-user-input" need_source=0
   comment=$(firewall_tag_comment "$tag") || return 1
   case "$tag" in
     dhcp) protocol=udp port=67 ;;
@@ -970,10 +1169,12 @@ firewall_rules_file_match() {
     forward) chain="ufw-user-forward" need_source=1 ;;
   esac
   # A rule only stands in for ours when it accepts everything ours would: the
-  # same interface, source, protocol and port, an ACCEPT target, and no other
-  # match. A narrower rule (one port, one output interface, one destination)
-  # or a non-ACCEPT target leaves hotspot traffic unhandled.
-  LC_ALL=C awk -v iface="$iface" -v subnet="$subnet" -v comment="$comment" -v owner_only="$owner_only" -v protocol="$protocol" -v port="$port" -v chain="$chain" -v need_source="$need_source" '
+  # same interface, source, optional egress (for forward), protocol and port,
+  # an ACCEPT target, and no other match. A narrower rule (one port, a
+  # mismatched output interface, one destination) or a non-ACCEPT target leaves
+  # hotspot traffic unhandled. When egress is "*", any optional -o interface is
+  # accepted (used for lost-state owner detection).
+  LC_ALL=C awk -v iface="$iface" -v subnet="$subnet" -v comment="$comment" -v owner_only="$owner_only" -v protocol="$protocol" -v port="$port" -v chain="$chain" -v need_source="$need_source" -v egress="$egress" '
     owner_only == 1 && index($0, comment) == 0 { next }
     $1 == "-A" && $2 == chain {
       line = $0
@@ -983,25 +1184,28 @@ firewall_rules_file_match() {
       matched_source = (need_source == 0)
       matched_protocol = (protocol == "")
       matched_port = (port == "")
+      matched_egress = (egress == "" || egress == "*")
       accepted = 0
       extra = 0
       for (i = 3; i <= n; i += 2) {
         if (i == n) extra = 1
         else if (field[i] == "-i" && field[i + 1] == iface) scoped = 1
+        else if (field[i] == "-o" && chain == "ufw-user-forward" && egress == "*") matched_egress = 1
+        else if (field[i] == "-o" && chain == "ufw-user-forward" && egress != "" && field[i + 1] == egress) matched_egress = 1
         else if (field[i] == "-s" && need_source == 1 && field[i + 1] == subnet) matched_source = 1
         else if (field[i] == "-p" && protocol != "" && field[i + 1] == protocol) matched_protocol = 1
         else if (field[i] == "--dport" && port != "" && field[i + 1] == port) matched_port = 1
         else if (field[i] == "-j" && field[i + 1] == "ACCEPT") accepted = 1
         else extra = 1
       }
-      if (scoped && matched_source && matched_protocol && matched_port && accepted && !extra) found = 1
+      if (scoped && matched_source && matched_protocol && matched_port && matched_egress && accepted && !extra) found = 1
     }
     END { exit found ? 0 : 1 }
-  ' <<<"$rules"
+  ' <<<"$rules_text"
 }
 
 firewall_rules_present() {
-  local iface=$1 subnet=$2 rules tag
+  local iface=$1 subnet=$2 egress=${3:-} rules tag tag_egress
   firewall_scope_valid "$iface" "$subnet" || return 1
   # Presence is read from the firewall's own rules, independently of
   # ownership: rules with an equivalent effect the user added (never
@@ -1011,12 +1215,14 @@ firewall_rules_present() {
   # recovers rules by their owner comment when it runs.
   rules=$(firewall_rules_file) || return 1
   for tag in "${FIREWALL_TAGS[@]}"; do
-    firewall_rules_file_tag_equivalent "$rules" "$iface" "$subnet" "$tag" || return 1
+    tag_egress=""
+    [[ $tag == "forward" ]] && tag_egress=$egress
+    firewall_rules_file_tag_equivalent "$rules" "$iface" "$subnet" "$tag" "$tag_egress" || return 1
   done
 }
 
 firewall_add_tag() {
-  local iface=$1 subnet=$2 tag=$3
+  local iface=$1 subnet=$2 tag=$3 egress=${4:-}
   case "$tag" in
     dhcp)
       ufw allow in on "$iface" proto udp to any port 67 comment "$UFW_OWNER:dhcp" >/dev/null
@@ -1028,14 +1234,18 @@ firewall_add_tag() {
       ufw allow in on "$iface" from "$subnet" proto tcp to any port 53 comment "$UFW_OWNER:dns" >/dev/null
       ;;
     forward)
-      ufw route allow in on "$iface" from "$subnet" comment "$UFW_OWNER:forward" >/dev/null
+      if [[ -n $egress ]]; then
+        ufw route allow in on "$iface" out on "$egress" from "$subnet" comment "$UFW_OWNER:forward" >/dev/null
+      else
+        ufw route allow in on "$iface" from "$subnet" comment "$UFW_OWNER:forward" >/dev/null
+      fi
       ;;
     *) return 1 ;;
   esac
 }
 
 firewall_delete_tag() {
-  local iface=$1 subnet=$2 tag=$3
+  local iface=$1 subnet=$2 tag=$3 egress=${4:-}
   case "$tag" in
     dhcp)
       ufw delete allow in on "$iface" proto udp to any port 67 comment "$UFW_OWNER:dhcp" >/dev/null
@@ -1047,51 +1257,68 @@ firewall_delete_tag() {
       ufw delete allow in on "$iface" from "$subnet" proto tcp to any port 53 comment "$UFW_OWNER:dns" >/dev/null
       ;;
     forward)
-      ufw route delete allow in on "$iface" from "$subnet" comment "$UFW_OWNER:forward" >/dev/null
+      if [[ -n $egress ]]; then
+        ufw route delete allow in on "$iface" out on "$egress" from "$subnet" comment "$UFW_OWNER:forward" >/dev/null
+      else
+        ufw route delete allow in on "$iface" from "$subnet" comment "$UFW_OWNER:forward" >/dev/null
+      fi
       ;;
     *) return 1 ;;
   esac
 }
 
 firewall_remove_installed_tags() {
-  local iface=$1 subnet=$2
+  local iface=$1 subnet=$2 egress=""
   shift 2
-  local rules tag failed=0
+  if [[ ${1:-} == --egress=* ]]; then
+    egress=${1#--egress=}
+    shift
+  fi
+  local rules tag tag_egress failed=0
   require_privileged
   firewall_scope_valid "$iface" "$subnet" || return 1
+  [[ -z $egress ]] || firewall_iface_valid "$egress" || return 1
   for tag in "$@"; do
     firewall_tag_valid "$tag" || return 1
   done
   rules=$(ufw show added 2>/dev/null) || return 1
   # Keep going past a failed rule so one bad delete doesn't strand the rest.
   for tag in "$@"; do
-    firewall_remove_record "$rules" "$iface" "$subnet" "$tag" || failed=1
+    tag_egress=""
+    [[ $tag == "forward" ]] && tag_egress=$egress
+    firewall_remove_record "$rules" "$iface" "$subnet" "$tag" "$tag_egress" || failed=1
   done
   (( failed == 0 ))
 }
 
 firewall_apply() {
-  local iface=$1 subnet=$2 rules state tag
+  local iface subnet egress rules state tag tag_egress
   local -a installed=() owned=()
   require_privileged
-  firewall_scope_valid "$iface" "$subnet" || fail "invalid firewall scope"
+  (($# == 0)) || fail "invalid internal firewall-apply arguments"
+  resolve_hotspot_profile_scope
+  iface=$HOTSPOT_RESOLVED_IFACE
+  subnet=$HOTSPOT_RESOLVED_SUBNET
+  egress=$(upstream_egress_iface "$iface")
   rules=$(ufw show added 2>/dev/null) || fail "could not read active UFW rules"
   state=$(firewall_state_records) || fail "could not read hotspot firewall state"
 
   for tag in "${FIREWALL_TAGS[@]}"; do
-    if firewall_tag_present "$rules" "$iface" "$subnet" "$tag"; then
+    tag_egress=""
+    [[ $tag == "forward" ]] && tag_egress=$egress
+    if firewall_tag_present "$rules" "$iface" "$subnet" "$tag" "$tag_egress"; then
       # Only a rule this hotspot recorded installing is its to remove later;
       # a matching rule that was already there stays the user's. A lost
       # ownership file is recovered by firewall_remove's owner-comment
       # fallback instead of retroactively claiming existing rules.
-      ! firewall_state_text_has "$state" "$iface" "$subnet" "$tag" || owned+=("$tag")
+      ! firewall_state_text_has "$state" "$iface" "$subnet" "$tag" "$tag_egress" || owned+=("$tag")
       continue
     fi
-    if firewall_tag_equivalent_present "$rules" "$iface" "$subnet" "$tag"; then
+    if firewall_tag_equivalent_present "$rules" "$iface" "$subnet" "$tag" "$tag_egress"; then
       continue
     fi
-    if ! firewall_add_tag "$iface" "$subnet" "$tag"; then
-      if ((${#installed[@]} > 0)) && ! firewall_remove_installed_tags "$iface" "$subnet" "${installed[@]}"; then
+    if ! firewall_add_tag "$iface" "$subnet" "$tag" "$tag_egress"; then
+      if ((${#installed[@]} > 0)) && ! firewall_remove_installed_tags "$iface" "$subnet" "--egress=$egress" "${installed[@]}"; then
         fail "could not install hotspot firewall rule $tag and rollback failed"
       fi
       fail "could not install hotspot firewall rule $tag"
@@ -1100,8 +1327,8 @@ firewall_apply() {
     owned+=("$tag")
   done
 
-  if ! firewall_state_add_tags "$iface" "$subnet" "${owned[@]}"; then
-    if ((${#installed[@]} > 0)) && ! firewall_remove_installed_tags "$iface" "$subnet" "${installed[@]}"; then
+  if ! firewall_state_add_tags "$iface" "$subnet" "--egress=$egress" "${owned[@]}"; then
+    if ((${#installed[@]} > 0)) && ! firewall_remove_installed_tags "$iface" "$subnet" "--egress=$egress" "${installed[@]}"; then
       fail "could not record hotspot firewall ownership and rollback failed"
     fi
     fail "could not record hotspot firewall ownership"
@@ -1111,31 +1338,48 @@ firewall_apply() {
 }
 
 firewall_rollback() {
-  local iface=$1 subnet=$2
-  shift 2
+  local iface subnet rules state tag failed=0 rec_iface rec_subnet rec_tag rec_egress matched
   require_privileged
-  firewall_scope_valid "$iface" "$subnet" || fail "invalid firewall rollback scope"
   (($# > 0 && $# <= ${#FIREWALL_TAGS[@]})) || fail "invalid firewall rollback rules"
-  local tag
   for tag in "$@"; do
     firewall_tag_valid "$tag" || fail "invalid firewall rollback rule"
   done
-  firewall_remove_installed_tags "$iface" "$subnet" "$@" ||
-    fail "could not roll back hotspot firewall rules"
+  resolve_hotspot_profile_scope
+  iface=$HOTSPOT_RESOLVED_IFACE
+  subnet=$HOTSPOT_RESOLVED_SUBNET
+  rules=$(ufw show added 2>/dev/null) || fail "could not read active UFW rules"
+  state=$(firewall_state_records) || fail "could not read hotspot firewall state"
+  for tag in "$@"; do
+    matched=0
+    if [[ -n $state ]]; then
+      while IFS=$'\t' read -r rec_iface rec_subnet rec_tag rec_egress; do
+        if [[ $rec_iface == "$iface" && $rec_subnet == "$subnet" && $rec_tag == "$tag" ]]; then
+          matched=1
+          firewall_remove_record "$rules" "$iface" "$subnet" "$tag" "${rec_egress:-}" || failed=1
+        fi
+      done <<<"$state"
+    fi
+    if (( matched == 0 )); then
+      firewall_remove_record "$rules" "$iface" "$subnet" "$tag" "" || failed=1
+    fi
+  done
+  (( failed == 0 )) || fail "could not roll back hotspot firewall rules"
 }
 
 firewall_remove_record() {
-  local rules=$1 iface=$2 subnet=$3 tag=$4
-  if firewall_tag_present "$rules" "$iface" "$subnet" "$tag"; then
-    firewall_delete_tag "$iface" "$subnet" "$tag" || return 1
+  local rules=$1 iface=$2 subnet=$3 tag=$4 egress=${5:-}
+  if firewall_tag_present "$rules" "$iface" "$subnet" "$tag" "$egress"; then
+    firewall_delete_tag "$iface" "$subnet" "$tag" "$egress" || return 1
   fi
-  firewall_state_remove_tags "$iface" "$subnet" "$tag"
+  firewall_state_remove_tags "$iface" "$subnet" "--egress=$egress" "$tag"
 }
 
 # Removes only the rules recorded as installed by this hotspot; with no
-# records there is nothing of ours to remove, whatever UFW currently holds.
+# records, recovers rules carrying this hotspot's owner comment scoped to the
+# NetworkManager profile's interface and subnet (including egress-scoped
+# forward rules).
 firewall_remove() {
-  local rules="" state="" iface subnet tag record
+  local rules="" state="" iface subnet tag egress="" record line found_egress
   local -a records=() failed=()
   require_privileged
   state=$(firewall_state_records) || fail "could not read hotspot firewall state"
@@ -1148,19 +1392,33 @@ firewall_remove() {
     iface=$(recorded_iface)
     [[ -n $iface ]] || return 0
     subnet=$(shared_subnet)
+    rules=$(ufw show added 2>/dev/null) || fail "could not read active UFW rules"
     for tag in "${FIREWALL_TAGS[@]}"; do
       if [[ -n $state ]]; then
         state+=$'\n'
       fi
       state+="$iface"$'\t'"$subnet"$'\t'"$tag"
     done
+    # Also recover any egress-scoped owner-commented forward rules for this
+    # interface and subnet.
+    while IFS= read -r line; do
+      if [[ $line =~ ^ufw\ route\ allow\ in\ on\ ([^ ]+)\ out\ on\ ([^ ]+)\ from\ ([^ ]+)\ comment\ \'omarchy-hotspot:forward\'$ ]]; then
+        if [[ ${BASH_REMATCH[1]} == "$iface" && ${BASH_REMATCH[3]} == "$subnet" ]]; then
+          found_egress=${BASH_REMATCH[2]}
+          if firewall_iface_valid "$found_egress"; then
+            state+=$'\n'"$iface"$'\t'"$subnet"$'\tforward\t'"$found_egress"
+          fi
+        fi
+      fi
+    done <<<"$rules"
+  else
+    rules=$(ufw show added 2>/dev/null) || fail "could not read active UFW rules"
   fi
   mapfile -t records <<<"$state"
-  rules=$(ufw show added 2>/dev/null) || fail "could not read active UFW rules"
   # Keep going past a failed rule so one bad delete doesn't strand the rest.
   for record in "${records[@]}"; do
-    IFS=$'\t' read -r iface subnet tag <<<"$record"
-    firewall_remove_record "$rules" "$iface" "$subnet" "$tag" || failed+=("$tag")
+    IFS=$'\t' read -r iface subnet tag egress <<<"$record"
+    firewall_remove_record "$rules" "$iface" "$subnet" "$tag" "${egress:-}" || failed+=("$tag")
   done
   ((${#failed[@]} == 0)) || fail "could not remove hotspot firewall rule ${failed[*]}"
 }
@@ -1180,6 +1438,7 @@ privileged_function() {
     routing-rollback) printf 'routing_rollback\n' ;;
     host-prepare) printf 'host_prepare\n' ;;
     release) printf 'hotspot_release\n' ;;
+    dispatcher-down) printf 'dispatcher_down\n' ;;
     lock-init) printf 'lock_init\n' ;;
     *) return 1 ;;
   esac
@@ -1192,22 +1451,25 @@ lock_init() {
 }
 
 privileged_run() {
-  local action=$1 function
+  local action=$1 function helper
   shift
   function=$(privileged_function "$action") || return 2
   if (( EUID == 0 )); then
     # A subshell, so a helper's fail() ends that step rather than the caller,
     # just as it would in the separate sudo/pkexec process.
     ("$function" "$@")
-  elif has_terminal; then
-    sudo "$(self_path)" "$action" "$@"
   else
-    pkexec "$(self_path)" "$action" "$@"
+    helper=$(resolve_priv_helper)
+    if has_terminal; then
+      sudo "$helper" "$action" "$@"
+    else
+      pkexec "$helper" "$action" "$@"
+    fi
   fi
 }
 
 firewall_ensure() {
-  local backend iface subnet output tag duplicate
+  local backend iface subnet egress output tag duplicate
   FIREWALL_ADDED_TAGS=()
   HOTSPOT_FIREWALL_IFACE=""
   HOTSPOT_FIREWALL_SUBNET=""
@@ -1217,10 +1479,11 @@ firewall_ensure() {
   case $backend in
     ufw)
       subnet=$(shared_subnet)
+      egress=$(upstream_egress_iface "$iface")
       HOTSPOT_FIREWALL_IFACE=$iface
       HOTSPOT_FIREWALL_SUBNET=$subnet
-      firewall_rules_present "$iface" "$subnet" && return
-      output=$(privileged_run firewall-apply "$iface" "$subnet") || fail "could not apply hotspot firewall rules"
+      firewall_rules_present "$iface" "$subnet" "$egress" && return
+      output=$(privileged_run firewall-apply) || fail "could not apply hotspot firewall rules"
       while IFS= read -r tag; do
         [[ -n $tag ]] || continue
         if ! firewall_tag_valid "$tag"; then
@@ -1249,25 +1512,79 @@ firewall_ensure() {
 
 firewall_rollback_if_needed() {
   ((${#FIREWALL_ADDED_TAGS[@]} > 0)) || return 0
-  privileged_run firewall-rollback "$HOTSPOT_FIREWALL_IFACE" "$HOTSPOT_FIREWALL_SUBNET" \
-    "${FIREWALL_ADDED_TAGS[@]}"
+  privileged_run firewall-rollback "${FIREWALL_ADDED_TAGS[@]}"
 }
 
 ipv4_forwarding_enabled() {
   [[ $(sysctl -n net.ipv4.ip_forward 2>/dev/null) == "1" ]]
 }
 
-forwarding_state_owned() {
+# Lists overlay/VPN tunnel interfaces currently present so forwarding_enable can
+# snapshot those that already existed while net.ipv4.ip_forward was 0.
+forwarding_tunnel_links() {
+  local link
+  while IFS= read -r link; do
+    case $link in
+      wg* | tun* | tap* | tailscale* | zt*)
+        firewall_iface_valid "$link" && printf '%s\n' "$link"
+        ;;
+    esac
+  done < <(ip -o link show 2>/dev/null | awk -F': ' '{ sub(/@.*/, "", $2); print $2 }' || true)
+}
+
+# Validates and parses forwarding.state into FORWARDING_PRIOR_VALUE and
+# FORWARDING_IGNORED_IFACES. Accepts both legacy `enabled` and structured
+# `prior=0` (+ optional `ignored_ifaces=...`) formats.
+forwarding_state_read() {
+  local line key val item first=1
+  FORWARDING_PRIOR_VALUE="0"
+  FORWARDING_IGNORED_IFACES=""
   [[ -e $FORWARDING_STATE_FILE || -L $FORWARDING_STATE_FILE ]] || return 1
   hotspot_state_file_usable "$FORWARDING_STATE_FILE" "invalid hotspot forwarding state file"
-  [[ $(<"$FORWARDING_STATE_FILE") == "enabled" ]] || fail "invalid hotspot forwarding state"
+  while IFS= read -r line; do
+    if (( first )); then
+      first=0
+      if [[ $line == "enabled" ]]; then
+        FORWARDING_PRIOR_VALUE="0"
+        continue
+      elif [[ $line == "prior=0" ]]; then
+        FORWARDING_PRIOR_VALUE="0"
+        continue
+      else
+        fail "invalid hotspot forwarding state"
+      fi
+    fi
+    key=${line%%=*}
+    val=${line#*=}
+    if [[ $key == "ignored_ifaces" ]]; then
+      if [[ -n $val ]]; then
+        local IFS=,
+        for item in $val; do
+          firewall_iface_valid "$item" || fail "invalid hotspot forwarding state"
+        done
+      fi
+      FORWARDING_IGNORED_IFACES=$val
+    else
+      fail "invalid hotspot forwarding state"
+    fi
+  done <"$FORWARDING_STATE_FILE"
+  (( first == 0 )) || fail "invalid hotspot forwarding state"
+}
+
+forwarding_state_owned() {
+  forwarding_state_read
 }
 
 forwarding_state_write() {
-  local tmp
+  local prior=${1:-0} ignored=${2:-} tmp
+  [[ $prior == "0" ]] || return 1
   hotspot_state_prepare
   tmp=$(mktemp "$HOTSPOT_STATE_DIR/.forwarding.state.XXXXXX") || return 1
-  if ! printf '%s\n' enabled >"$tmp" || ! chmod 0644 "$tmp" || ! mv -f "$tmp" "$FORWARDING_STATE_FILE"; then
+  {
+    printf 'prior=%s\n' "$prior"
+    [[ -z $ignored ]] || printf 'ignored_ifaces=%s\n' "$ignored"
+  } >"$tmp" || { rm -f "$tmp"; return 1; }
+  if ! chmod 0644 "$tmp" || ! mv -f "$tmp" "$FORWARDING_STATE_FILE"; then
     rm -f "$tmp"
     return 1
   fi
@@ -1278,16 +1595,22 @@ forwarding_state_clear() {
 }
 
 forwarding_enable() {
-  local current
+  local current preexisting=""
   require_privileged
+  (($# == 0)) || fail "invalid internal forwarding-enable arguments"
+  resolve_hotspot_profile_scope
   current=$(sysctl -n net.ipv4.ip_forward 2>/dev/null) || fail "could not read IPv4 forwarding state"
   [[ $current == "0" || $current == "1" ]] || fail "invalid IPv4 forwarding state '$current'"
   if [[ $current == "1" ]]; then
     return
   fi
+  # Snapshot VPN/tunnel links that already existed with ip_forward=0 so normal
+  # client tunnels (e.g. tailscale0, wg0 client) do not keep ip_forward=1 stuck
+  # on after the hotspot stops.
+  preexisting=$(forwarding_tunnel_links | paste -sd, - || true)
   sysctl -q -w net.ipv4.ip_forward=1 >/dev/null || fail "could not enable IPv4 forwarding"
   ipv4_forwarding_enabled || fail "IPv4 forwarding did not become enabled"
-  if ! forwarding_state_write; then
+  if ! forwarding_state_write "$current" "$preexisting"; then
     sysctl -q -w net.ipv4.ip_forward=0 >/dev/null 2>&1 || true
     fail "could not record hotspot forwarding ownership"
   fi
@@ -1296,15 +1619,14 @@ forwarding_enable() {
 SYSCTL_CONFIG_FILES=(/etc/sysctl.conf /etc/sysctl.d/*.conf /run/sysctl.d/*.conf /usr/lib/sysctl.d/*.conf)
 
 # Another router that may have come up after the hotspot claimed forwarding:
-# a sysctl config asking for forwarding at boot, a second NetworkManager
-# shared connection, a container/VM bridge, or a VPN or overlay tunnel
-# (WireGuard, OpenVPN, Tailscale, ZeroTier) that may route for others. The
-# kernel does not record who needs forwarding, and the hotspot's marker only
-# says who turned it on first, so anything that looks like a router keeps it
-# on: leaving it on costs nothing a later reboot would not, while turning it
-# off cuts off whoever was routing.
+# a sysctl config asking for forwarding at boot (which Tailscale exit nodes and
+# subnet routers require), a second NetworkManager shared connection, a
+# container/VM bridge, or a newly-created VPN/overlay router interface (wg*,
+# tun*, tap*, zt*) that was NOT already present when ip_forward was 0. Normal
+# tailscale* client interfaces do not need IPv4 forwarding and therefore do not
+# keep ip_forward=1 stuck on when no sysctl router config is present.
 forwarding_other_user() {
-  local name method link file
+  local ignored=${1:-} name method link file
   for file in "${SYSCTL_CONFIG_FILES[@]}"; do
     [[ -r $file ]] || continue
     if grep -Eq '^[[:space:]]*net[./]ipv4[./]ip_forward[[:space:]]*=[[:space:]]*1[[:space:]]*$' "$file"; then
@@ -1323,7 +1645,14 @@ forwarding_other_user() {
   done < <(LC_ALL=C nmcli -e no -g NAME connection show --active 2>/dev/null || true)
   while IFS= read -r link; do
     case $link in
-      docker* | br-* | virbr* | podman* | cni* | lxcbr* | incusbr* | lxdbr* | wg* | tun* | tap* | tailscale* | zt*)
+      docker* | br-* | virbr* | podman* | cni* | lxcbr* | incusbr* | lxdbr*)
+        printf 'interface %s\n' "$link"
+        return 0
+        ;;
+      wg* | tun* | tap* | zt*)
+        case ",$ignored," in
+          *",$link,"*) continue ;;
+        esac
         printf 'interface %s\n' "$link"
         return 0
         ;;
@@ -1335,13 +1664,14 @@ forwarding_other_user() {
 forwarding_restore() {
   local current other
   require_privileged
-  forwarding_state_owned || return 0
+  (($# == 0)) || fail "invalid internal forwarding-restore arguments"
+  forwarding_state_read || return 0
   current=$(sysctl -n net.ipv4.ip_forward 2>/dev/null) || fail "could not read IPv4 forwarding state"
   [[ $current == "0" || $current == "1" ]] || fail "invalid IPv4 forwarding state '$current'"
-  if [[ $current == "1" ]] && other=$(forwarding_other_user); then
+  if [[ $current == "1" ]] && other=$(forwarding_other_user "$FORWARDING_IGNORED_IFACES"); then
     echo "hotspot: leaving IPv4 forwarding on; still routing for $other" >&2
   elif [[ $current == "1" ]]; then
-    sysctl -q -w net.ipv4.ip_forward=0 >/dev/null || fail "could not restore IPv4 forwarding"
+    sysctl -q -w "net.ipv4.ip_forward=$FORWARDING_PRIOR_VALUE" >/dev/null || fail "could not restore IPv4 forwarding"
     ipv4_forwarding_enabled && fail "IPv4 forwarding did not become disabled"
   fi
   forwarding_state_clear || fail "could not clear hotspot forwarding ownership"
@@ -1361,10 +1691,11 @@ forwarding_restore_if_owned() {
 # Full-tunnel VPN clients (Cloudflare WARP, Tailscale exit nodes, WireGuard)
 # install IPv4 policy rules ahead of `main` (priority < 32766) that pull
 # forwarded AP client packets into the tunnel, where consumer clients drop
-# them. Adding `iif <iface> lookup main priority 1` keeps only forwarded
-# packets arriving on the AP interface on the main routing table; the host's
-# own traffic keeps using the VPN, and priority 0 (`local`) still handles
-# DHCP/DNS to the host itself.
+# them. Adding `iif <iface> lookup main priority 1 protocol 207` keeps only
+# forwarded packets arriving on the AP interface on the main routing table;
+# the host's own traffic keeps using the VPN, priority 0 (`local`) still
+# handles DHCP/DNS to the host itself, and `protocol 207` tags ownership so
+# lost state files can still be recovered without touching user rules.
 routing_rule_present() {
   local iface=$1 rules
   firewall_iface_valid "$iface" || return 1
@@ -1380,6 +1711,28 @@ routing_rule_present() {
         if ($i == "lookup" && $(i + 1) == "main") has_main = 1
       }
       if (has_iif && has_main) { found = 1; exit }
+    }
+    END { exit(found ? 0 : 1) }
+  ' <<<"$rules"
+}
+
+# Matches ONLY a priority-1 bypass rule carrying omarchy-hotspot's protocol tag.
+routing_owner_rule_present() {
+  local iface=$1 rules
+  firewall_iface_valid "$iface" || return 1
+  rules=$(ip -4 rule show 2>/dev/null) || return 1
+  awk -v iface="$iface" -v prio="$ROUTING_PRIORITY" -v proto="$ROUTING_PROTO" '
+    {
+      p = $1
+      sub(/:$/, "", p)
+      if (p + 0 != prio + 0) next
+      has_iif = 0; has_main = 0; has_proto = 0
+      for (i = 2; i <= NF; i++) {
+        if ($i == "iif" && $(i + 1) == iface) has_iif = 1
+        if ($i == "lookup" && $(i + 1) == "main") has_main = 1
+        if (($i == "proto" || $i == "protocol") && $(i + 1) == proto) has_proto = 1
+      }
+      if (has_iif && has_main && has_proto) { found = 1; exit }
     }
     END { exit(found ? 0 : 1) }
   ' <<<"$rules"
@@ -1431,16 +1784,21 @@ routing_state_clear() {
 }
 
 routing_apply() {
-  local iface=$1
+  local iface
   require_privileged
-  firewall_iface_valid "$iface" || fail "invalid routing interface"
+  (($# == 0)) || fail "invalid internal routing-apply arguments"
+  resolve_hotspot_profile_scope
+  iface=$HOTSPOT_RESOLVED_IFACE
   if routing_rule_present "$iface"; then
     return 0
   fi
-  ip -4 rule add iif "$iface" lookup main priority "$ROUTING_PRIORITY" >/dev/null ||
+  if ! main_has_default_route "$iface"; then
+    fail "routing table 'main' has no usable default route; cannot install VPN bypass for $iface"
+  fi
+  ip -4 rule add iif "$iface" lookup main priority "$ROUTING_PRIORITY" protocol "$ROUTING_PROTO" >/dev/null ||
     fail "could not add hotspot VPN bypass route rule for $iface"
   if ! routing_state_write "$iface"; then
-    ip -4 rule del iif "$iface" lookup main priority "$ROUTING_PRIORITY" >/dev/null 2>&1 || true
+    ip -4 rule del iif "$iface" lookup main priority "$ROUTING_PRIORITY" protocol "$ROUTING_PROTO" >/dev/null 2>&1 || true
     fail "could not record hotspot routing ownership"
   fi
   printf '%s\n' "$iface"
@@ -1449,20 +1807,35 @@ routing_apply() {
 routing_remove() {
   local iface
   require_privileged
-  iface=$(routing_state_iface) || return 0
-  if routing_rule_present "$iface"; then
-    ip -4 rule del iif "$iface" lookup main priority "$ROUTING_PRIORITY" >/dev/null ||
+  if iface=$(routing_state_iface); then
+    if routing_owner_rule_present "$iface"; then
+      ip -4 rule del iif "$iface" lookup main priority "$ROUTING_PRIORITY" protocol "$ROUTING_PROTO" >/dev/null ||
+        fail "could not remove hotspot VPN bypass route rule for $iface"
+    elif routing_rule_present "$iface"; then
+      ip -4 rule del iif "$iface" lookup main priority "$ROUTING_PRIORITY" >/dev/null ||
+        fail "could not remove hotspot VPN bypass route rule for $iface"
+    fi
+    routing_state_clear || fail "could not clear hotspot routing ownership"
+    return 0
+  fi
+  # Safe ownership-verified fallback when routing.state is missing: only delete
+  # a priority-1 rule on the profile's interface that carries our protocol tag,
+  # leaving any pre-existing user priority-1 rule completely untouched.
+  iface=$(recorded_iface)
+  [[ -n $iface ]] || return 0
+  if routing_owner_rule_present "$iface"; then
+    ip -4 rule del iif "$iface" lookup main priority "$ROUTING_PRIORITY" protocol "$ROUTING_PROTO" >/dev/null ||
       fail "could not remove hotspot VPN bypass route rule for $iface"
   fi
-  routing_state_clear || fail "could not clear hotspot routing ownership"
 }
 
 routing_rollback() {
-  local iface=$1 recorded
+  local recorded iface
   require_privileged
-  firewall_iface_valid "$iface" || fail "invalid routing rollback interface"
+  (($# == 0)) || fail "invalid internal routing-rollback arguments"
   recorded=$(routing_state_iface) || return 0
-  [[ $recorded == "$iface" ]] || return 0
+  iface=$(recorded_iface)
+  [[ -z $iface || $recorded == "$iface" ]] || return 0
   routing_remove
 }
 
@@ -1473,68 +1846,93 @@ routing_ensure() {
   [[ -n $iface ]] || return 0
   routing_policy_active || return 0
   routing_rule_present "$iface" && return 0
-  output=$(privileged_run routing-apply "$iface") || fail "could not add hotspot VPN bypass route rule"
+  if ! main_has_default_route "$iface"; then
+    echo "hotspot: VPN policy routing is active, but routing table 'main' has no usable default route; VPN bypass not installed" >&2
+    return 0
+  fi
+  output=$(privileged_run routing-apply) || fail "could not add hotspot VPN bypass route rule"
   [[ -z $output || $output == "$iface" ]] || fail "invalid routing helper response"
   HOTSPOT_ROUTING_ADDED_IFACE=$output
 }
 
 routing_rollback_if_needed() {
   [[ -n $HOTSPOT_ROUTING_ADDED_IFACE ]] || return 0
-  privileged_run routing-rollback "$HOTSPOT_ROUTING_ADDED_IFACE"
+  privileged_run routing-rollback
 }
 
 # Combines firewall, IPv4 forwarding, and VPN-bypass routing setup into one
 # privileged step so starting the hotspot from the GUI only asks for polkit
-# once. Rolls back any earlier step inside the same root invocation on failure.
+# once. Resolves interface, subnet, egress, and VPN bypass necessity directly
+# from NetworkManager and kernel state (never from caller arguments), and rolls
+# back any earlier step on error or signal via an EXIT trap.
 host_prepare() {
-  local iface=$1 subnet=$2 want_fw=$3 want_fwd=$4 want_route=$5
-  local fw_output="" tag route_output=""
+  local backend iface subnet egress fw_output="" tag route_output=""
   local -a added_fw=()
-  local added_fwd=0
+  local added_fwd=0 added_route=0 committed=0
   require_privileged
-  firewall_scope_valid "$iface" "$subnet" || fail "invalid host-prepare scope"
-  [[ $want_fw == 0 || $want_fw == 1 ]] || fail "invalid host-prepare firewall flag"
-  [[ $want_fwd == 0 || $want_fwd == 1 ]] || fail "invalid host-prepare forwarding flag"
-  [[ $want_route == 0 || $want_route == 1 ]] || fail "invalid host-prepare routing flag"
+  (($# == 0)) || fail "invalid internal host-prepare arguments"
+  resolve_hotspot_profile_scope
+  iface=$HOTSPOT_RESOLVED_IFACE
+  subnet=$HOTSPOT_RESOLVED_SUBNET
+  egress=$(upstream_egress_iface "$iface")
+  backend=$(firewall_backend)
 
-  if (( want_fw )); then
-    fw_output=$(firewall_apply "$iface" "$subnet") || exit 1
-    while IFS= read -r tag; do
-      [[ -n $tag ]] || continue
-      added_fw+=("$tag")
-      printf 'fw:%s\n' "$tag"
-    done <<<"$fw_output"
-  fi
-
-  if (( want_fwd )); then
-    if ! forwarding_enable; then
-      if ((${#added_fw[@]} > 0)); then
-        firewall_remove_installed_tags "$iface" "$subnet" "${added_fw[@]}" >/dev/null 2>&1 || true
-      fi
-      fail "could not enable IPv4 forwarding for hotspot"
+  _host_prepare_cleanup() {
+    (( committed == 0 )) || return 0
+    if (( added_route )); then
+      routing_remove >/dev/null 2>&1 || true
     fi
+    if (( added_fwd )); then
+      forwarding_restore >/dev/null 2>&1 || true
+    fi
+    if ((${#added_fw[@]} > 0)); then
+      firewall_remove_installed_tags "$iface" "$subnet" "--egress=$egress" "${added_fw[@]}" >/dev/null 2>&1 || true
+    fi
+  }
+  trap '_host_prepare_cleanup' EXIT
+
+  case $backend in
+    ufw)
+      if ! firewall_rules_present "$iface" "$subnet" "$egress"; then
+        fw_output=$(firewall_apply) || exit 1
+        while IFS= read -r tag; do
+          [[ -n $tag ]] || continue
+          added_fw+=("$tag")
+          printf 'fw:%s\n' "$tag"
+        done <<<"$fw_output"
+      fi
+      ;;
+    firewalld | nftables)
+      fail "$backend is active but unsupported; configure DHCP (UDP/67), DNS (TCP/UDP/53), and forwarding for $iface before retrying"
+      ;;
+    none) ;;
+    *) fail "unrecognized firewall backend '$backend'" ;;
+  esac
+
+  if ! ipv4_forwarding_enabled; then
+    forwarding_enable || fail "could not enable IPv4 forwarding for hotspot"
     added_fwd=1
     printf 'fwd:1\n'
   fi
 
-  if (( want_route )); then
-    if ! route_output=$(routing_apply "$iface"); then
-      if (( added_fwd )); then
-        forwarding_restore >/dev/null 2>&1 || true
+  if routing_policy_active && ! routing_rule_present "$iface"; then
+    if main_has_default_route "$iface"; then
+      route_output=$(routing_apply) || fail "could not add hotspot VPN bypass route rule"
+      if [[ -n $route_output ]]; then
+        added_route=1
+        printf 'route:%s\n' "$route_output"
       fi
-      if ((${#added_fw[@]} > 0)); then
-        firewall_remove_installed_tags "$iface" "$subnet" "${added_fw[@]}" >/dev/null 2>&1 || true
-      fi
-      fail "could not add hotspot VPN bypass route rule"
-    fi
-    if [[ -n $route_output ]]; then
-      printf 'route:%s\n' "$route_output"
+    else
+      echo "hotspot: VPN policy routing is active, but routing table 'main' has no usable default route; VPN bypass not installed" >&2
     fi
   fi
+
+  committed=1
+  trap - EXIT
 }
 
 host_prepare_ensure() {
-  local backend iface subnet want_fw=0 want_fwd=0 want_route=0 output line tag duplicate existing
+  local backend iface subnet egress want_fw=0 want_fwd=0 want_route=0 output line tag duplicate existing
   FIREWALL_ADDED_TAGS=()
   HOTSPOT_FIREWALL_IFACE=""
   HOTSPOT_FIREWALL_SUBNET=""
@@ -1544,12 +1942,13 @@ host_prepare_ensure() {
   iface=$(ap_iface)
   [[ -n $iface ]] || fail "no Wi-Fi interface to scope firewall setup"
   subnet=$(shared_subnet)
+  egress=$(upstream_egress_iface "$iface")
 
   case $backend in
     ufw)
       HOTSPOT_FIREWALL_IFACE=$iface
       HOTSPOT_FIREWALL_SUBNET=$subnet
-      if ! firewall_rules_present "$iface" "$subnet"; then
+      if ! firewall_rules_present "$iface" "$subnet" "$egress"; then
         want_fw=1
       fi
       ;;
@@ -1565,14 +1964,18 @@ host_prepare_ensure() {
   fi
 
   if routing_policy_active && ! routing_rule_present "$iface"; then
-    want_route=1
+    if main_has_default_route "$iface"; then
+      want_route=1
+    else
+      echo "hotspot: VPN policy routing is active, but routing table 'main' has no usable default route; VPN bypass not installed" >&2
+    fi
   fi
 
   if (( want_fw == 0 && want_fwd == 0 && want_route == 0 )); then
     return 0
   fi
 
-  output=$(privileged_run host-prepare "$iface" "$subnet" "$want_fw" "$want_fwd" "$want_route") ||
+  output=$(privileged_run host-prepare) ||
     fail "could not prepare host networking for hotspot"
 
   while IFS= read -r line; do
@@ -1677,7 +2080,7 @@ parse_hotspot_args() {
 # and keep the saved choice.
 # save_profile() writes the profile; start() then brings the AP up.
 start() {
-  local ssid band save_data security nm_up_error=""
+  local ssid band save_data security nm_up_error="" started=0
   local -a apply_args
   parse_hotspot_args "$@"
   ssid=${HOTSPOT_OPERANDS[0]:-}
@@ -1697,18 +2100,36 @@ start() {
   fi
   apply_args+=(-- "${HOTSPOT_OPERANDS[@]}")
   save_profile "${apply_args[@]}"
+
+  _start_signal_cleanup() {
+    trap - INT TERM
+    (( started == 0 )) || exit 130
+    if profile_active; then
+      nmcli connection down "$PROFILE" >/dev/null 2>&1 || true
+    fi
+    routing_rollback_if_needed >/dev/null 2>&1 || true
+    firewall_rollback_if_needed >/dev/null 2>&1 || true
+    forwarding_restore_if_owned >/dev/null 2>&1 || true
+    exit 130
+  }
+  trap '_start_signal_cleanup' INT TERM
+
   host_prepare_ensure
   # Keep NetworkManager's own error text: a failed activation may have
   # nothing to do with the band (busy radio, failed shared connection), and
   # the reason tells the user what to fix.
   if ! nm_up_error=$(nmcli connection up "$PROFILE" 2>&1 >/dev/null); then
+    trap - INT TERM
     rollback_start "could not start hotspot (does this adapter allow AP mode on band '$band'?): $nm_up_error" 1
   fi
   # The AP now runs the saved settings.
   hotspot_pending_clear
   if ! ipv4_forwarding_enabled; then
+    trap - INT TERM
     rollback_start "IPv4 forwarding is not enabled after hotspot activation" 1
   fi
+  started=1
+  trap - INT TERM
 }
 
 # Serialize everything that changes the profile, firewall rules or forwarding
@@ -1817,8 +2238,11 @@ ap_down() {
 }
 
 hotspot_host_state_owned() {
-  [[ -e $FORWARDING_STATE_FILE || -L $FORWARDING_STATE_FILE || -s $FIREWALL_STATE_FILE || -e $ROUTING_STATE_FILE || -L $ROUTING_STATE_FILE ]] ||
-    firewall_owner_rules_present
+  local iface
+  [[ -e $FORWARDING_STATE_FILE || -L $FORWARDING_STATE_FILE || -s $FIREWALL_STATE_FILE || -e $ROUTING_STATE_FILE || -L $ROUTING_STATE_FILE ]] && return 0
+  firewall_owner_rules_present && return 0
+  iface=$(recorded_iface)
+  [[ -n $iface ]] && routing_owner_rule_present "$iface"
 }
 
 # Rules under the hotspot's owner comment for the profile's interface, read
@@ -1826,14 +2250,16 @@ hotspot_host_state_owned() {
 # and firewall_remove recovers them by that comment, so stop() must still
 # hand them to it rather than skip the privileged step.
 firewall_owner_rules_present() {
-  local rules iface subnet tag
+  local rules iface subnet tag tag_egress
   rules=$(firewall_rules_file) || return 1
   iface=$(recorded_iface)
   [[ -n $iface ]] || return 1
   subnet=$(shared_subnet) || return 1
   firewall_scope_valid "$iface" "$subnet" || return 1
   for tag in "${FIREWALL_TAGS[@]}"; do
-    firewall_rules_file_tag_present "$rules" "$iface" "$subnet" "$tag" && return 0
+    tag_egress=""
+    [[ $tag == "forward" ]] && tag_egress="*"
+    firewall_rules_file_tag_present "$rules" "$iface" "$subnet" "$tag" "$tag_egress" && return 0
   done
   return 1
 }
@@ -1852,6 +2278,134 @@ hotspot_release() {
   # so the hotspot's own rules go whether or not UFW is running right now.
   (firewall_remove) || failed+=("firewall rule removal")
   ((${#failed[@]} == 0)) || fail "could not release hotspot host state: ${failed[*]}"
+}
+
+# Invoked by the NetworkManager dispatcher on pre-down / down of
+# omarchy-hotspot. Uses a non-blocking shared lock so an active `stop`,
+# `apply`, `start`, or `teardown` owns its own lifecycle without deadlocking
+# against synchronous NM pre-down hooks; external deactivations (`nmcli
+# connection down`, radio off, crash, plugin removal) release host state
+# immediately.
+dispatcher_down() {
+  local shared fd
+  require_privileged
+  (($# == 0)) || fail "invalid internal dispatcher-down arguments"
+  hotspot_state_prepare
+  shared=$(hotspot_shared_lock_path)
+  if [[ -f $shared && ! -L $shared ]]; then
+    exec {fd}<"$shared" || return 0
+    if ! flock -n "$fd"; then
+      exec {fd}<&-
+      return 0
+    fi
+  fi
+  if hotspot_host_state_owned; then
+    hotspot_release
+  fi
+  if [[ -n ${fd:-} ]]; then
+    exec {fd}<&-
+  fi
+}
+
+# Install the root-owned privileged helper, NetworkManager dispatcher hook,
+# and polkit policy/rule targeting ONLY the installed helper path.
+install_helper() {
+  require_root_bootstrap install-helper
+  (($# == 0)) || fail "install-helper takes no arguments"
+  local helper_dir dispatcher_dir policy_dir rule_dir tmp
+  helper_dir=$(dirname "$PRIV_HELPER_PATH")
+  dispatcher_dir=$(dirname "$NM_DISPATCHER_PATH")
+  policy_dir=$(dirname "$POLKIT_POLICY_PATH")
+  rule_dir=$(dirname "$POLKIT_RULE_PATH")
+
+  install -d -o 0 -g 0 -m 0755 "$helper_dir" "$dispatcher_dir" "$policy_dir" "$rule_dir" ||
+    fail "could not create helper installation directories"
+
+  install -o 0 -g 0 -m 0755 "$(self_path)" "$PRIV_HELPER_PATH" ||
+    fail "could not install privileged helper at $PRIV_HELPER_PATH"
+
+  tmp=$(umask 022; mktemp "$dispatcher_dir/.90-omarchy-hotspot.XXXXXX") ||
+    fail "could not stage NetworkManager dispatcher"
+  cat >"$tmp" <<EOF
+#!/bin/bash
+# Installed by omarchy-hotspot install-helper.
+# Cleans up hotspot firewall, forwarding, and VPN bypass state when the AP goes down.
+set -euo pipefail
+action="\${2:-}"
+[[ \${CONNECTION_ID:-} == "$PROFILE" ]] || exit 0
+case "\$action" in
+  pre-down | down)
+    [[ -x "$PRIV_HELPER_PATH" && ! -L "$PRIV_HELPER_PATH" ]] || exit 0
+    exec "$PRIV_HELPER_PATH" dispatcher-down
+    ;;
+esac
+EOF
+  if ! chown 0:0 "$tmp" || ! chmod 0755 "$tmp" || ! mv -f "$tmp" "$NM_DISPATCHER_PATH"; then
+    rm -f "$tmp"
+    fail "could not install NetworkManager dispatcher at $NM_DISPATCHER_PATH"
+  fi
+
+  tmp=$(umask 022; mktemp "$policy_dir/.io.omarchy.hotspot.policy.XXXXXX") ||
+    fail "could not stage polkit policy"
+  cat >"$tmp" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>Omarchy</vendor>
+  <vendor_url>https://github.com/ujo4eva/omarchy-hotspot</vendor_url>
+  <action id="io.omarchy.hotspot.manage">
+    <description>Manage Wi-Fi hotspot networking</description>
+    <message>Authentication is required to configure Wi-Fi hotspot firewall, forwarding, and VPN bypass rules</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">$PRIV_HELPER_PATH</annotate>
+  </action>
+</policyconfig>
+EOF
+  if ! chown 0:0 "$tmp" || ! chmod 0644 "$tmp" || ! mv -f "$tmp" "$POLKIT_POLICY_PATH"; then
+    rm -f "$tmp"
+    fail "could not install polkit policy at $POLKIT_POLICY_PATH"
+  fi
+
+  tmp=$(umask 022; mktemp "$rule_dir/.90-omarchy-hotspot.rules.XXXXXX") ||
+    fail "could not stage polkit rule"
+  cat >"$tmp" <<EOF
+// Installed by omarchy-hotspot install-helper.
+// Targets only the root-owned hotspot helper binary.
+polkit.addRule(function(action, subject) {
+  if (action.id === "io.omarchy.hotspot.manage" &&
+      action.lookup("program") === "$PRIV_HELPER_PATH" &&
+      subject.local && subject.active &&
+      (subject.isInGroup("wheel") || subject.isInGroup("sudo"))) {
+    return polkit.Result.AUTH_ADMIN_KEEP;
+  }
+});
+EOF
+  if ! chown 0:0 "$tmp" || ! chmod 0644 "$tmp" || ! mv -f "$tmp" "$POLKIT_RULE_PATH"; then
+    rm -f "$tmp"
+    fail "could not install polkit rule at $POLKIT_RULE_PATH"
+  fi
+
+  hotspot_state_prepare
+  echo "hotspot: installed privileged helper at $PRIV_HELPER_PATH"
+  echo "hotspot: installed NetworkManager dispatcher at $NM_DISPATCHER_PATH"
+  echo "hotspot: installed polkit policy at $POLKIT_POLICY_PATH"
+  echo "hotspot: installed polkit rule at $POLKIT_RULE_PATH"
+}
+
+# Remove the root-owned privileged helper, NetworkManager dispatcher, and
+# polkit files installed by `install-helper`.
+uninstall_helper() {
+  require_root_bootstrap uninstall-helper
+  (($# == 0)) || fail "uninstall-helper takes no arguments"
+  rm -f -- "$PRIV_HELPER_PATH" "$NM_DISPATCHER_PATH" "$POLKIT_POLICY_PATH" "$POLKIT_RULE_PATH" ||
+    fail "could not remove installed hotspot helper files"
+  echo "hotspot: removed privileged helper, NetworkManager dispatcher, and polkit files"
 }
 
 # Turning the hotspot off releases what it turned on, in one privileged step.
@@ -1914,10 +2468,14 @@ qr() {
     printf '%s' "$value"
   }
 
-  security=WPA
+  if [[ $(profile_security) == "wpa3" ]]; then
+    security=SAE
+  else
+    security=WPA
+  fi
   payload="WIFI:T:$security;S:$(escape "$ssid");P:$(escape "$password");;"
 
-  printf 'meta\t%s\t%s\t%s\n' "$iface" "$security" "$ssid"
+  printf 'meta\t%s\t%s\t%s\n' "$(sanitize_status_value "$iface")" "$security" "$(sanitize_status_value "$ssid")"
   command -v qrencode >/dev/null 2>&1 || fail "qrencode is missing (install with: sudo pacman -S qrencode)"
   ascii=$(printf '%s' "$payload" | qrencode --type ASCII --margin 4 --output -)
   while IFS= read -r line; do
@@ -1961,8 +2519,9 @@ save_profile() {
 
   IFS= read -r password || true
   [[ -n $ssid ]] || fail "SSID required"
-  (( ${#password} >= 8 && ${#password} <= 63 )) ||
-    fail "password must be 8-63 characters"
+  valid_hotspot_ssid "$ssid" || fail "SSID must be 1-32 UTF-8 bytes without control characters"
+  valid_hotspot_password "$password" ||
+    fail "password must be 8-63 printable ASCII characters"
   # A limit that cannot be applied fails before the profile changes at all,
   # so a rejected limit never leaves new credentials behind.
   if (( limit_given )); then
@@ -1984,28 +2543,27 @@ save_profile() {
 
   if profile_configured; then
     # SSID/band ride argv (not secret); the passphrase goes through the
-    # scriptable editor so it never shows up in /proc. Band, channel and width
-    # change together: NM rejects a band whose saved channel or width belongs to
-    # another band (2.4 GHz with channel 149 or 80 MHz), so the width returns to
-    # auto, and an empty channel lets NM pick.
+    # scriptable editor (properly quoted) so it never shows up in /proc. Band,
+    # channel and width change together: NM rejects a band whose saved channel
+    # or width belongs to another band (2.4 GHz with channel 149 or 80 MHz), so
+    # the width returns to auto, and an empty channel lets NM pick. Pin
+    # ipv6.method disabled so IPv6 never bypasses IPv4 firewall/VPN scoping.
     nmcli connection modify "$PROFILE" ssid "$ssid" 802-11-wireless.band "$nm_band" \
       802-11-wireless.channel "$nm_channel" 802-11-wireless.channel-width auto \
-      connection.interface-name "$device" >/dev/null 2>&1 ||
+      ipv6.method disabled connection.interface-name "$device" >/dev/null 2>&1 ||
       fail "could not apply hotspot settings"
     if [[ -z $(profile_shared_address) ]]; then
       nmcli connection modify "$PROFILE" ipv4.method shared ipv4.addresses "$DEFAULT_SHARED_ADDRESS" >/dev/null 2>&1 ||
         fail "could not configure hotspot shared subnet"
     fi
-    printf 'set wifi-sec.psk %s\nsave\nquit\n' "$password" |
-      nmcli connection edit "$PROFILE" >/dev/null 2>&1 ||
+    write_profile_psk "$password" ||
       fail "could not apply hotspot password"
   else
     nmcli connection add type wifi ifname "$device" con-name "$PROFILE" ssid "$ssid" \
       mode ap 802-11-wireless.band "$nm_band" 802-11-wireless.channel "$nm_channel" wifi-sec.key-mgmt wpa-psk \
-      ipv4.method shared ipv4.addresses "$DEFAULT_SHARED_ADDRESS" autoconnect no >/dev/null ||
+      ipv4.method shared ipv4.addresses "$DEFAULT_SHARED_ADDRESS" ipv6.method disabled autoconnect no >/dev/null ||
       fail "could not create hotspot profile"
-    printf 'set wifi-sec.psk %s\nsave\nquit\n' "$password" |
-      nmcli connection edit "$PROFILE" >/dev/null 2>&1 ||
+    write_profile_psk "$password" ||
       fail "could not set hotspot password"
   fi
 
@@ -2076,7 +2634,7 @@ profile_live_settings() {
 }
 
 hotspot_pending_set() {
-  [[ -n $HOTSPOT_PENDING_FILE ]] || return 0
+  [[ -n $HOTSPOT_PENDING_FILE && ! -L $HOTSPOT_PENDING_FILE ]] || return 0
   { : >"$HOTSPOT_PENDING_FILE"; } 2>/dev/null || true
 }
 
@@ -2181,15 +2739,14 @@ teardown() {
 setup() {
   require_root setup
   hotspot_lock
-  local backend iface subnet
+  local backend iface
   backend=$(firewall_backend)
   iface=$(ap_iface)
   [[ -n $iface ]] || fail "no Wi-Fi interface to scope firewall setup"
   case $backend in
     ufw)
-      subnet=$(shared_subnet)
-      firewall_apply "$iface" "$subnet" >/dev/null
-      echo "hotspot: firewall rules installed for $iface"
+      firewall_apply >/dev/null
+      echo "hotspot: firewall rules installed for $HOTSPOT_RESOLVED_IFACE"
       ;;
     firewalld | nftables) firewall_warn_unsupported "$backend" "$iface" ;;
     none)
@@ -2197,13 +2754,17 @@ setup() {
       ;;
   esac
   if routing_policy_active; then
-    routing_apply "$iface" >/dev/null
-    echo "hotspot: VPN bypass route rule installed for $iface"
+    if main_has_default_route "$iface"; then
+      routing_apply >/dev/null
+      echo "hotspot: VPN bypass route rule installed for $HOTSPOT_RESOLVED_IFACE"
+    else
+      echo "hotspot: VPN policy routing is active, but routing table 'main' has no usable default route; VPN bypass not installed" >&2
+    fi
   fi
 }
 
 diagnose() {
-  local iface phy
+  local iface phy egress
   iface=$(ap_iface)
   echo "== hotspot diagnose =="
   echo "kernel: $(uname -r)"
@@ -2212,16 +2773,34 @@ diagnose() {
   printf 'jq: %s\n' "$(jq --version 2>/dev/null || echo missing)"
   printf 'qrencode: %s\n' "$(qrencode --version 2>/dev/null || echo missing)"
   printf 'dnsmasq: %s\n' "$(dnsmasq --version 2>/dev/null | head -n 1 || echo missing)"
+  if priv_helper_trusted "$PRIV_HELPER_PATH"; then
+    echo "privileged helper: installed ($PRIV_HELPER_PATH)"
+  elif [[ -e $PRIV_HELPER_PATH || -L $PRIV_HELPER_PATH ]]; then
+    echo "privileged helper: UNTRUSTED ($PRIV_HELPER_PATH)"
+  else
+    echo "privileged helper: not installed (run: sudo $(self_path) install-helper)"
+  fi
+  if [[ -x $NM_DISPATCHER_PATH && ! -L $NM_DISPATCHER_PATH ]]; then
+    echo "nm dispatcher: installed ($NM_DISPATCHER_PATH)"
+  else
+    echo "nm dispatcher: not installed"
+  fi
   echo "firewall: $(firewall_backend)"
   if ipv4_forwarding_enabled; then
     echo "ipv4 forwarding: yes"
   else
     echo "ipv4 forwarding: no"
   fi
+  egress=$(upstream_egress_iface "$iface")
+  echo "main default egress: ${egress:-none}"
   if [[ -n $iface ]] && routing_rule_present "$iface"; then
     echo "vpn bypass rule: yes (iif $iface lookup main priority $ROUTING_PRIORITY)"
   elif routing_policy_active; then
-    echo "vpn bypass rule: no (policy routing detected; added on start)"
+    if [[ -n $egress ]]; then
+      echo "vpn bypass rule: no (policy routing detected; added on start)"
+    else
+      echo "vpn bypass rule: unavailable (policy routing detected, but table 'main' has no usable default route)"
+    fi
   else
     echo "vpn bypass rule: not needed (no policy routing active)"
   fi
@@ -2258,11 +2837,12 @@ diagnose() {
 }
 
 usage() {
-  echo "Usage: $(basename "$0") <status|start|stop|toggle|qr|apply|setup|teardown|alias-set|alias-remove|diagnose|generate-password> [ssid] [band] [--save-data=auto|always|never] [--security=wpa2|mixed|wpa3] [max-clients|unlimited]" >&2
+  echo "Usage: $(basename "$0") <status|secret|start|stop|toggle|qr|apply|setup|teardown|install-helper|uninstall-helper|alias-set|alias-remove|diagnose|generate-password> [ssid] [band] [--save-data=auto|always|never] [--security=wpa2|mixed|wpa3] [max-clients|unlimited]" >&2
 }
 
 case "${1:-}" in
   status) status ;;
+  secret) secret ;;
   start) shift; start "$@" ;;
   stop) stop ;;
   toggle) toggle ;;
@@ -2270,29 +2850,27 @@ case "${1:-}" in
   apply) shift; apply "$@" ;;
   setup) setup ;;
   teardown) teardown ;;
+  install-helper) shift; install_helper "$@" ;;
+  uninstall-helper) shift; uninstall_helper "$@" ;;
   firewall-apply)
-    shift
-    if (($# != 2)) || ! firewall_scope_valid "$@"; then
+    if (($# != 1)); then
       fail "invalid internal firewall-apply arguments"
     fi
-    require_root firewall-apply "$@"
-    firewall_apply "$@"
+    require_root firewall-apply
+    firewall_apply
     ;;
   firewall-rollback)
     shift
-    if (($# < 3 || $# > 6)) || ! firewall_scope_valid "$1" "$2"; then
+    if (($# < 1 || $# > ${#FIREWALL_TAGS[@]})); then
       fail "invalid internal firewall-rollback arguments"
     fi
-    firewall_iface=$1
-    firewall_subnet=$2
-    shift 2
     for tag in "$@"; do
       if ! firewall_tag_valid "$tag"; then
         fail "invalid internal firewall-rollback arguments"
       fi
     done
-    require_root firewall-rollback "$firewall_iface" "$firewall_subnet" "$@"
-    firewall_rollback "$firewall_iface" "$firewall_subnet" "$@"
+    require_root firewall-rollback "$@"
+    firewall_rollback "$@"
     ;;
   forwarding-enable)
     if (($# != 1)); then
@@ -2309,29 +2887,32 @@ case "${1:-}" in
     forwarding_restore
     ;;
   routing-apply)
-    shift
-    if (($# != 1)) || ! firewall_iface_valid "$1"; then
+    if (($# != 1)); then
       fail "invalid internal routing-apply arguments"
     fi
-    require_root routing-apply "$1"
-    routing_apply "$1"
+    require_root routing-apply
+    routing_apply
     ;;
   routing-rollback)
-    shift
-    if (($# != 1)) || ! firewall_iface_valid "$1"; then
+    if (($# != 1)); then
       fail "invalid internal routing-rollback arguments"
     fi
-    require_root routing-rollback "$1"
-    routing_rollback "$1"
+    require_root routing-rollback
+    routing_rollback
     ;;
   host-prepare)
-    shift
-    if (($# != 5)) || ! firewall_scope_valid "$1" "$2" ||
-      [[ $3 != 0 && $3 != 1 ]] || [[ $4 != 0 && $4 != 1 ]] || [[ $5 != 0 && $5 != 1 ]]; then
+    if (($# != 1)); then
       fail "invalid internal host-prepare arguments"
     fi
-    require_root host-prepare "$@"
-    host_prepare "$@"
+    require_root host-prepare
+    host_prepare
+    ;;
+  dispatcher-down)
+    if (($# != 1)); then
+      fail "invalid internal dispatcher-down arguments"
+    fi
+    require_root dispatcher-down
+    dispatcher_down
     ;;
   alias-set) shift; set_client_alias "$@" ;;
   alias-remove) shift; remove_client_alias "$@" ;;

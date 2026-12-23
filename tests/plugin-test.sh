@@ -83,7 +83,22 @@ assertEqual(
   'Model falls back to neighbour hostname when no alias is set'
 )
 assertEqual(network.hotspotCredentialsError('', '12345678'), 'Enter a hotspot name', 'Model validates empty SSID')
+assertEqual(network.hotspotCredentialsError('Bad\nName', '12345678'), 'Hotspot name must be 1-32 bytes without control characters', 'Model rejects control characters in SSID')
+assertEqual(network.hotspotCredentialsError('a'.repeat(33), '12345678'), 'Hotspot name must be 1-32 bytes without control characters', 'Model rejects SSID over 32 bytes')
+assertEqual(network.hotspotCredentialsError('é'.repeat(17), '12345678'), 'Hotspot name must be 1-32 bytes without control characters', 'Model counts UTF-8 byte length for SSID limit')
+assertEqual(network.hotspotCredentialsError('é'.repeat(16), '12345678'), '', 'Model accepts 32-byte UTF-8 SSID')
 assertEqual(network.hotspotCredentialsError('Net', 'short'), 'Password needs 8+ characters', 'Model validates short password')
 assertEqual(network.hotspotCredentialsError('Net', 'a'.repeat(64)), "Password can't exceed 63 characters", 'Model validates long password')
+assertEqual(network.hotspotCredentialsError('Net', 'pass\tword12'), 'Password must use printable ASCII characters', 'Model rejects control chars in password')
+assertEqual(network.hotspotCredentialsError('Net', 'passwörd12'), 'Password must use printable ASCII characters', 'Model rejects non-ASCII in password')
+assertEqual(network.hotspotCredentialsError('Net', '-my "pass" \\ 123'), '', 'Model accepts printable ASCII passwords with spaces, quotes, backslashes, and leading dash')
 assertEqual(network.hotspotCredentialsError('Net', '12345678'), '', 'Model accepts valid hotspot credentials')
+
+// Panel hardening checks (M1, M2)
+assert(!/if \(next\.ap_capable !== "1" && hotspot\.ap_capable === "1"\)/.test(panelSource), 'Panel.qml does not keep ap_capable sticky')
+assert(/id:\s*hotspotActionTimeout[\s\S]*?interval:\s*35000/.test(panelSource), 'Panel.qml enforces a 35s timeout on hotspotActionProc')
+assert(/hotspotActionProc\.signal\(15\)/.test(panelSource), 'Panel.qml signals hotspotActionProc on timeout/cancel')
+assert(/hotspotErr\.text[\s\S]*?\.slice\(0,\s*500\)/.test(panelSource), 'Panel.qml slices hotspot action stderr to 500 characters')
+assert(/payload\.ssid\s*=\s*hotspot\.ssid/.test(panelSource) && !/payload\.ssid\s*=\s*hotspotSsid/.test(panelSource), 'Panel.qml passes on-air hotspot.ssid (not unsaved draft) to QR')
+assert(/\[hotspotCommand,\s*"secret"\]/.test(panelSource) && !/next\.password/.test(panelSource), 'Panel.qml fetches PSK via dedicated secret subcommand instead of status polling')
 JS
