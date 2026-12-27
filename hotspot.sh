@@ -206,6 +206,9 @@ ap_capable() {
 # `iw phy <phy> info` only exposes band presence, not per-band AP support, so this
 # over-approximates; an AP that fails on a reported band surfaces the real
 # NetworkManager reason instead of a silent fallback.
+# nl80211_band numbering: Band 1 = 2.4 GHz, Band 2 = 5 GHz, Band 3 = 60 GHz
+# (WiGig), Band 4 = 6 GHz. Also inspect non-disabled frequency lines as a
+# fallback in case a driver numbers bands differently.
 ap_bands() {
   local phy
   phy=$(phy_for_iface "$1") || return 0
@@ -214,7 +217,13 @@ ap_bands() {
     $1 == "Wiphy" { selected = ($2 == phy) }
     selected && /^[[:space:]]*Band 1:[[:space:]]*$/ { out = emit(out, "2.4") }
     selected && /^[[:space:]]*Band 2:[[:space:]]*$/ { out = emit(out, "5") }
-    selected && /^[[:space:]]*Band 3:[[:space:]]*$/ { out = emit(out, "6") }
+    selected && /^[[:space:]]*Band 4:[[:space:]]*$/ { out = emit(out, "6") }
+    selected && /^[[:space:]]*\*[[:space:]]*[0-9]+(\.[0-9]+)?[[:space:]]*MHz([[:space:]]|$)/ && !/\(disabled\)/ {
+      freq = $2 + 0
+      if (freq >= 2400 && freq < 2500) out = emit(out, "2.4")
+      else if (freq >= 4900 && freq < 5925) out = emit(out, "5")
+      else if (freq >= 5925 && freq < 7125) out = emit(out, "6")
+    }
     function emit(acc, band) {
       if (seen[band]) return acc
       seen[band] = 1
@@ -222,6 +231,22 @@ ap_bands() {
     }
     END { print out }
   '
+}
+
+# Active AP channel frequency in MHz. On AP-mode interfaces `iw dev <iface> link`
+# reports "Not connected.", whereas `iw dev <iface> info` reports `channel N (XXXX MHz)`.
+ap_freq() {
+  local iface=$1 freq
+  freq=$(iw dev "$iface" info 2>/dev/null |
+    awk '/^[[:space:]]*channel[[:space:]]+[0-9]+[[:space:]]+\([0-9]+(\.[0-9]+)?[[:space:]]*MHz\)/ {
+      gsub(/[^0-9.]/, "", $3)
+      print $3
+      exit
+    }' || true)
+  if [[ -z $freq ]]; then
+    freq=$(iw dev "$iface" link 2>/dev/null | awk '/freq:/ { print $2; exit }' || true)
+  fi
+  printf '%s\n' "$freq"
 }
 
 band_supported() {
@@ -253,11 +278,11 @@ first_wifi_device() {
 }
 
 profile_configured() {
-  [[ -n $(nm_get NAME connection show 2>/dev/null | grep -x "$PROFILE") ]]
+  nm_get NAME connection show 2>/dev/null | grep -Fxq -- "$PROFILE"
 }
 
 profile_active() {
-  [[ -n $(LC_ALL=C nmcli -t -f NAME connection show --active 2>/dev/null | grep -x "$PROFILE") ]]
+  LC_ALL=C nmcli -t -f NAME connection show --active 2>/dev/null | grep -Fxq -- "$PROFILE"
 }
 
 recorded_iface() {
@@ -704,7 +729,7 @@ status() {
     max_clients=$(profile_max_clients)
 
     if ((active)); then
-      freq=$(iw dev "$iface" link 2>/dev/null | awk '/freq:/ { print $2; exit }' || true)
+      freq=$(ap_freq "$iface")
       ip=$(ip -j addr show dev "$iface" 2>/dev/null |
         jq -r '.[0].addr_info[]? | select(.family == "inet") | .local' 2>/dev/null | head -n 1 || true)
       client_list=$(station_list "$iface")
@@ -1158,10 +1183,22 @@ firewall_rules_file_tag_equivalent() {
   firewall_rules_file_match "$1" "$2" "$3" "$4" 0 "${5:-}"
 }
 
+hex_encode_ascii() {
+  local s=$1 i hex=""
+  local LC_ALL=C
+  for ((i = 0; i < ${#s}; i++)); do
+    printf -v hex '%s%02x' "$hex" "'${s:i:1}"
+  done
+  printf '%s\n' "$hex"
+}
+
 firewall_rules_file_match() {
   local rules_text=$1 iface=$2 subnet=$3 tag=$4 owner_only=$5 egress=${6:-}
-  local comment protocol="" port="" chain="ufw-user-input" need_source=0
+  local comment comment_hex="" protocol="" port="" chain="ufw-user-input" need_source=0
   comment=$(firewall_tag_comment "$tag") || return 1
+  if (( owner_only == 1 )); then
+    comment_hex=$(hex_encode_ascii "$comment")
+  fi
   case "$tag" in
     dhcp) protocol=udp port=67 ;;
     dns-udp) protocol=udp port=53 need_source=1 ;;
@@ -1174,9 +1211,21 @@ firewall_rules_file_match() {
   # mismatched output interface, one destination) or a non-ACCEPT target leaves
   # hotspot traffic unhandled. When egress is "*", any optional -o interface is
   # accepted (used for lost-state owner detection).
-  LC_ALL=C awk -v iface="$iface" -v subnet="$subnet" -v comment="$comment" -v owner_only="$owner_only" -v protocol="$protocol" -v port="$port" -v chain="$chain" -v need_source="$need_source" -v egress="$egress" '
-    owner_only == 1 && index($0, comment) == 0 { next }
+  # UFW writes user comments as hex-encoded `comment=<hex>` on the preceding
+  # `### tuple ###` line (not as `-m comment --comment` on `-A`), so owner_only
+  # matches either that tuple header or an inline `-m comment --comment`.
+  LC_ALL=C awk -v iface="$iface" -v subnet="$subnet" -v comment="$comment" -v comment_hex="$comment_hex" -v owner_only="$owner_only" -v protocol="$protocol" -v port="$port" -v chain="$chain" -v need_source="$need_source" -v egress="$egress" '
+    /^### tuple ### / {
+      tuple_owner = (comment_hex != "" && tolower($0) ~ (" comment=" comment_hex "([[:space:]]|$)"))
+      next
+    }
+    /^[[:space:]]*$/ || /^### / {
+      tuple_owner = 0
+      next
+    }
     $1 == "-A" && $2 == chain {
+      inline_owner = (index($0, comment) > 0)
+      if (owner_only == 1 && !inline_owner && !tuple_owner) next
       line = $0
       gsub(/ -m comment --comment ('\''[^'\'']*'\''|"[^"]*"|[^ ]+)/, "", line)
       n = split(line, field, " ")
@@ -1291,6 +1340,7 @@ firewall_remove_installed_tags() {
   (( failed == 0 ))
 }
 
+# shellcheck disable=SC2120
 firewall_apply() {
   local iface subnet egress rules state tag tag_egress
   local -a installed=() owned=()
@@ -1471,8 +1521,6 @@ privileged_run() {
 firewall_ensure() {
   local backend iface subnet egress output tag duplicate
   FIREWALL_ADDED_TAGS=()
-  HOTSPOT_FIREWALL_IFACE=""
-  HOTSPOT_FIREWALL_SUBNET=""
   backend=$(firewall_backend)
   iface=$(ap_iface)
   [[ -n $iface ]] || fail "no Wi-Fi interface to scope firewall setup"
@@ -1480,8 +1528,6 @@ firewall_ensure() {
     ufw)
       subnet=$(shared_subnet)
       egress=$(upstream_egress_iface "$iface")
-      HOTSPOT_FIREWALL_IFACE=$iface
-      HOTSPOT_FIREWALL_SUBNET=$subnet
       firewall_rules_present "$iface" "$subnet" "$egress" && return
       output=$(privileged_run firewall-apply) || fail "could not apply hotspot firewall rules"
       while IFS= read -r tag; do
@@ -1594,6 +1640,7 @@ forwarding_state_clear() {
   rm -f "$FORWARDING_STATE_FILE"
 }
 
+# shellcheck disable=SC2120
 forwarding_enable() {
   local current preexisting=""
   require_privileged
@@ -1661,6 +1708,7 @@ forwarding_other_user() {
   return 1
 }
 
+# shellcheck disable=SC2120
 forwarding_restore() {
   local current other
   require_privileged
@@ -1783,6 +1831,7 @@ routing_state_clear() {
   rm -f "$ROUTING_STATE_FILE"
 }
 
+# shellcheck disable=SC2120
 routing_apply() {
   local iface
   require_privileged
@@ -1829,6 +1878,7 @@ routing_remove() {
   fi
 }
 
+# shellcheck disable=SC2120
 routing_rollback() {
   local recorded iface
   require_privileged
@@ -1865,6 +1915,7 @@ routing_rollback_if_needed() {
 # once. Resolves interface, subnet, egress, and VPN bypass necessity directly
 # from NetworkManager and kernel state (never from caller arguments), and rolls
 # back any earlier step on error or signal via an EXIT trap.
+# shellcheck disable=SC2120
 host_prepare() {
   local backend iface subnet egress fw_output="" tag route_output=""
   local -a added_fw=()
@@ -1934,8 +1985,6 @@ host_prepare() {
 host_prepare_ensure() {
   local backend iface subnet egress want_fw=0 want_fwd=0 want_route=0 output line tag duplicate existing
   FIREWALL_ADDED_TAGS=()
-  HOTSPOT_FIREWALL_IFACE=""
-  HOTSPOT_FIREWALL_SUBNET=""
   HOTSPOT_ROUTING_ADDED_IFACE=""
 
   backend=$(firewall_backend)
@@ -1946,8 +1995,6 @@ host_prepare_ensure() {
 
   case $backend in
     ufw)
-      HOTSPOT_FIREWALL_IFACE=$iface
-      HOTSPOT_FIREWALL_SUBNET=$subnet
       if ! firewall_rules_present "$iface" "$subnet" "$egress"; then
         want_fw=1
       fi
@@ -2026,8 +2073,10 @@ rollback_start() {
 # 1) and drawn from /dev/urandom, since a WPA2 pre-shared key is the hotspot's
 # only gate and Math.random() would be predictable.
 generate_password() {
-  tr -dc 'A-HJ-NP-Za-km-z2-9' </dev/urandom | head -c 10 || true
-  echo
+  local pw
+  pw=$(LC_ALL=C tr -dc 'A-HJ-NP-Za-km-z2-9' </dev/urandom | head -c 10 || true)
+  (( ${#pw} == 10 )) || fail "could not generate hotspot password"
+  printf '%s\n' "$pw"
 }
 
 # Splits start/apply arguments into positional operands (SSID, band, and any
@@ -2286,6 +2335,7 @@ hotspot_release() {
 # against synchronous NM pre-down hooks; external deactivations (`nmcli
 # connection down`, radio off, crash, plugin removal) release host state
 # immediately.
+# shellcheck disable=SC2120
 dispatcher_down() {
   local shared fd
   require_privileged
@@ -2452,7 +2502,7 @@ toggle() {
 }
 
 qr() {
-  local ssid password iface security payload ascii
+  local ssid password iface security payload ascii line row column
   iface=$(ap_iface)
   ssid=$(profile_ssid)
   password=$(profile_secret)
@@ -2465,6 +2515,7 @@ qr() {
     value=${value//;/\\;}
     value=${value//,/\\,}
     value=${value//:/\\:}
+    value=${value//\"/\\\"}
     printf '%s' "$value"
   }
 
@@ -2479,9 +2530,9 @@ qr() {
   command -v qrencode >/dev/null 2>&1 || fail "qrencode is missing (install with: sudo pacman -S qrencode)"
   ascii=$(printf '%s' "$payload" | qrencode --type ASCII --margin 4 --output -)
   while IFS= read -r line; do
-    row=
+    row=""
     for ((column = 0; column < ${#line}; column += 2)); do
-      [[ ${line:column:2} == *#* ]] && row+=1 || row+=0
+      [[ ${line:column:2} == *#* ]] && row+="1" || row+="0"
     done
     printf '%s\n' "$row"
   done <<<"$ascii"
@@ -2764,7 +2815,7 @@ setup() {
 }
 
 diagnose() {
-  local iface phy egress
+  local iface phy="" egress devices
   iface=$(ap_iface)
   echo "== hotspot diagnose =="
   echo "kernel: $(uname -r)"
@@ -2774,7 +2825,11 @@ diagnose() {
   printf 'qrencode: %s\n' "$(qrencode --version 2>/dev/null || echo missing)"
   printf 'dnsmasq: %s\n' "$(dnsmasq --version 2>/dev/null | head -n 1 || echo missing)"
   if priv_helper_trusted "$PRIV_HELPER_PATH"; then
-    echo "privileged helper: installed ($PRIV_HELPER_PATH)"
+    if [[ $SCRIPT_PATH != "$PRIV_HELPER_PATH" ]] && ! cmp -s -- "$SCRIPT_PATH" "$PRIV_HELPER_PATH"; then
+      echo "privileged helper: OUT OF DATE ($PRIV_HELPER_PATH — re-run: sudo $(self_path) install-helper)"
+    else
+      echo "privileged helper: installed ($PRIV_HELPER_PATH)"
+    fi
   elif [[ -e $PRIV_HELPER_PATH || -L $PRIV_HELPER_PATH ]]; then
     echo "privileged helper: UNTRUSTED ($PRIV_HELPER_PATH)"
   else
@@ -2817,7 +2872,8 @@ diagnose() {
     echo "ap capable: unknown (could not determine Wi-Fi PHY for $iface)"
     echo "ap bands: unknown"
   fi
-  echo "wifi devices: $(first_wifi_device)"
+  devices=$(wifi_devices | paste -sd, - || true)
+  echo "wifi devices: ${devices:-none}"
   if profile_configured; then
     echo "profile: configured / $(profile_active && echo active || echo inactive)"
     echo "profile iface: $iface"
@@ -2827,18 +2883,40 @@ diagnose() {
     echo "profile: absent"
   fi
   if profile_active; then
-    echo "ap freq: $(iw dev "$iface" link 2>/dev/null | awk '/freq:/ { print $2; exit }')"
+    echo "ap freq: $(ap_freq "$iface")"
   fi
   echo "upstream: $(upstream_type)"
-  echo "valid interface combi"
-  iw phy 2>/dev/null |
+  echo "valid interface combinations:"
+  if [[ -n $phy ]]; then
+    iw phy "$phy" info 2>/dev/null
+  else
+    iw phy 2>/dev/null
+  fi |
     awk '/valid interface combinations/ { in_block = 1 } in_block && /^[[:space:]]*\*/ { print } in_block && !/^[[:space:]]*\*/ && !/valid interface combinations/ { exit }' ||
     echo "unknown (iw could not read the PHYs)"
+}
+
+is_privileged_subcommand() {
+  case "${1:-}" in
+    setup | teardown | uninstall-helper | \
+    firewall-apply | firewall-rollback | \
+    forwarding-enable | forwarding-restore | \
+    routing-apply | routing-rollback | \
+    host-prepare | release | dispatcher-down | lock-init)
+      return 0
+      ;;
+    *) return 1 ;;
+  esac
 }
 
 usage() {
   echo "Usage: $(basename "$0") <status|secret|start|stop|toggle|qr|apply|setup|teardown|install-helper|uninstall-helper|alias-set|alias-remove|diagnose|generate-password> [ssid] [band] [--save-data=auto|always|never] [--security=wpa2|mixed|wpa3] [max-clients|unlimited]" >&2
 }
+
+if [[ $SCRIPT_PATH == "$PRIV_HELPER_DEFAULT" || $(basename -- "$SCRIPT_PATH") == "omarchy-hotspot-priv" ]]; then
+  is_privileged_subcommand "${1:-}" ||
+    fail "subcommand '${1:-}' is not permitted via the privileged helper"
+fi
 
 case "${1:-}" in
   status) status ;;

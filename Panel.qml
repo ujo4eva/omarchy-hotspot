@@ -241,7 +241,7 @@ Panel {
   // demand via `hotspot.sh secret` only when opening the editor or starting an
   // already-configured hotspot, and cleared when the panel closes.
   property bool hotspotSecretLoaded: false
-  property string hotspotPendingAction: ""  // "" | "start" | "apply"
+  property string hotspotPendingAction: ""  // "" | "start" | "apply" | "toggle"
   property int hotspotSecretGeneration: 0
   // The hotspot fields the user has changed since opening the panel, by name.
   // The first status read fills only the others, so a late read never
@@ -300,6 +300,13 @@ Panel {
   // with the saved settings.
   readonly property int hotspotFocusMax: hotspotActive && !hotspotRestartPending ? 2 : 1
   onHotspotFocusMaxChanged: if (hotspotFocusIndex > hotspotFocusMax) hotspotFocusIndex = hotspotFocusMax
+
+  onHotspotAvailableChanged: {
+    if (!hotspotAvailable && focusSection === "hotspot") {
+      focusSection = "dns"
+      hotspotFocusIndex = 0
+    }
+  }
 
   onHotspotActiveChanged: {
     if (hotspotFocusIndex > hotspotFocusMax) hotspotFocusIndex = hotspotFocusMax
@@ -1341,6 +1348,7 @@ Panel {
   function updateHotspot(raw, exitCode, errorOutput) {
     var output = String(raw || "").trim()
     if (exitCode !== 0 || output === "") {
+      if (hotspotPendingAction === "toggle") hotspotPendingAction = ""
       var reason = String(errorOutput || "").replace(/\s+/g, " ").trim().slice(0, 500)
       if (reason !== "") hotspotStatusError = hotspotStrings.t("network.hotspotStatusFailedReason").arg(reason)
       else if (exitCode !== 0) hotspotStatusError = hotspotStrings.t("network.hotspotStatusFailed")
@@ -1379,6 +1387,10 @@ Panel {
       loadHotspotSecret()
     }
     if ((next.active === "1") !== wasActive) syncWifiNetworks()
+    if (hotspotPendingAction === "toggle") {
+      hotspotPendingAction = ""
+      toggleHotspot()
+    }
   }
 
   function loadHotspotSecret() {
@@ -1400,7 +1412,15 @@ Panel {
       return
     }
     var err = Model.hotspotCredentialsError(hotspotSsid, hotspotPassword, hotspotStrings.t)
-    if (err !== "") { hotspotError = err; return }
+    if (err !== "") {
+      if (!opened) {
+        openHotspotSetup()
+      } else {
+        hotspotError = err
+        hotspotSetupOpen = true
+      }
+      return
+    }
     hotspotActionKind = "start"
     hotspotBusy = true
     hotspotError = ""
@@ -1425,6 +1445,12 @@ Panel {
   }
 
   function toggleHotspot() {
+    if (hotspotBusy) return
+    if (!hotspotLoaded) {
+      hotspotPendingAction = "toggle"
+      refreshHotspot(true)
+      return
+    }
     if (hotspotActive) stopHotspot()
     else startHotspot()
   }
@@ -1433,6 +1459,8 @@ Panel {
     hotspotSetupOpen = !hotspotSetupOpen
     if (hotspotSetupOpen && hotspotConfigured && !hotspotSecretLoaded && !hotspotEditedFields.password) {
       loadHotspotSecret()
+    } else if (!hotspotSetupOpen && opened) {
+      Qt.callLater(function() { if (panel.loadedContent) panel.loadedContent.forceActiveFocus() })
     }
   }
 
@@ -1458,7 +1486,15 @@ Panel {
       return
     }
     var err = Model.hotspotCredentialsError(hotspotSsid, hotspotPassword, hotspotStrings.t)
-    if (err !== "") { hotspotError = err; return }
+    if (err !== "") {
+      if (!opened) {
+        openHotspotSetup()
+      } else {
+        hotspotError = err
+        hotspotSetupOpen = true
+      }
+      return
+    }
     hotspotActionKind = "apply"
     hotspotBusy = true
     hotspotError = ""
@@ -1507,6 +1543,7 @@ Panel {
   function cancelHotspotAlias() {
     hotspotAliasMac = ""
     hotspotAliasDraft = ""
+    if (opened) Qt.callLater(function() { if (panel.loadedContent) panel.loadedContent.forceActiveFocus() })
   }
 
   function saveHotspotAlias() {
@@ -1761,7 +1798,8 @@ Panel {
       }
       root.hotspotAliasMac = ""
       root.hotspotAliasDraft = ""
-      root.refreshHotspot()
+      if (root.opened) Qt.callLater(function() { if (panel.loadedContent) panel.loadedContent.forceActiveFocus() })
+      root.refreshHotspot(true)
     }
   }
 
@@ -2528,8 +2566,11 @@ Panel {
           Text {
             id: hotspotStatusLine
             textFormat: Text.PlainText
+            anchors.left: hotspotHeader.right
+            anchors.leftMargin: Style.space(8)
             anchors.right: parent.right
             anchors.verticalCenter: parent.verticalCenter
+            horizontalAlignment: Text.AlignRight
             text: {
               if (root.hotspotBusy) {
                 if (root.hotspotActionKind === "stop") return hotspotStrings.t("network.hotspotStopping")
@@ -2605,7 +2646,10 @@ Panel {
             id: hotspotToggleLabel
             textFormat: Text.PlainText
             anchors.left: parent.left
+            anchors.right: hotspotCogButton.left
+            anchors.rightMargin: Style.space(8)
             anchors.verticalCenter: parent.verticalCenter
+            elide: Text.ElideRight
             text: root.hotspotActive ? hotspotStrings.t("network.hotspotSharing") : hotspotStrings.t("network.hotspotShare")
             color: root.bar.foreground
             font.family: root.bar.fontFamily
@@ -2731,6 +2775,7 @@ Panel {
               root.markHotspotEdited("ssid")
               root.hotspotSsid = text
             }
+            onAccepted: hotspotPwField.forceActiveFocus()
             // Hand keys back to the panel, so a second Escape closes it.
             Keys.onEscapePressed: keyCatcher.forceActiveFocus()
           }
@@ -2773,6 +2818,7 @@ Panel {
                 root.markHotspotEdited("password")
                 root.hotspotPassword = text
               }
+              onAccepted: root.applyHotspot()
               Keys.onEscapePressed: keyCatcher.forceActiveFocus()
             }
 
@@ -2803,6 +2849,7 @@ Panel {
               horizontalPadding: 0
               verticalPadding: 0
               bordered: true
+              enabled: !root.hotspotBusy
               onClicked: root.generateHotspotPassword()
             }
 
@@ -3170,6 +3217,7 @@ Panel {
 
     active: root.hotspotActive && Model.hotspotMaxClients(root.hotspot) === limit
     selected: root.hotspotMaxClients === limit
+    enabled: !root.hotspotBusy
 
     onClicked: {
       root.markHotspotEdited("limit")
@@ -3192,6 +3240,7 @@ Panel {
 
     active: root.hotspotActive && root.hotspot.band === band
     selected: root.hotspotBand === band
+    enabled: !root.hotspotBusy
 
     onClicked: {
       root.markHotspotEdited("band")
