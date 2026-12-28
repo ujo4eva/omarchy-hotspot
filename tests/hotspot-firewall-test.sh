@@ -1973,6 +1973,49 @@ if (( $(id -u) != 0 )); then
   pass "privileged_run refuses user-writable scripts and untrusted helper paths"
 fi
 
+# Real UFW writes user comments as hex-encoded `comment=<hex>` on the
+# preceding `### tuple ###` header rather than inline on the `-A` line.
+# Lost-state owner detection must match that format so stop() cleans up on
+# real `/etc/ufw/user.rules` without claiming user rules under other comments.
+reset_firewall_fixture
+touch "$PROFILE_STATE"
+cat >"$UFW_RULES_FILE" <<'RULES'
+### tuple ### allow udp 67 0.0.0.0/0 any 0.0.0.0/0 in_wlan2 comment=6f6d61726368792d686f7473706f743a64686370
+-A ufw-user-input -i wlan2 -p udp --dport 67 -j ACCEPT
+
+### tuple ### allow udp 53 0.0.0.0/0 any 10.55.0.0/24 in_wlan2 comment=6f6d61726368792d686f7473706f743a646e73
+-A ufw-user-input -i wlan2 -p udp --dport 53 -s 10.55.0.0/24 -j ACCEPT
+
+### tuple ### route:allow any any 0.0.0.0/0 any 10.55.0.0/24 in_wlan2!out_eth0 comment=6f6d61726368792d686f7473706f743a666f7277617264
+-A ufw-user-forward -i wlan2 -o eth0 -s 10.55.0.0/24 -j ACCEPT
+RULES
+cat >"$TEST_TMP/ufw-tuple-owner-driver.sh" <<'DRIVER'
+user_rules=$(cat "$OMARCHY_HOTSPOT_UFW_RULES")
+firewall_rules_file_tag_present "$user_rules" wlan2 10.55.0.0/24 dhcp
+firewall_rules_file_tag_present "$user_rules" wlan2 10.55.0.0/24 dns-udp
+firewall_rules_file_tag_present "$user_rules" wlan2 10.55.0.0/24 forward "*"
+firewall_rules_file_tag_present "$user_rules" wlan2 10.55.0.0/24 forward eth0
+if firewall_rules_file_tag_present "$user_rules" wlan2 10.55.0.0/24 dns-tcp; then
+  echo "absent dns-tcp matched" >&2; exit 1
+fi
+SAVED_INTERFACE=wlan2 firewall_owner_rules_present
+DRIVER
+run_isolated "$TEST_TMP/ufw-tuple-owner-driver.sh"
+cat >"$UFW_RULES_FILE" <<'RULES'
+### tuple ### allow udp 67 0.0.0.0/0 any 0.0.0.0/0 in_wlan2 comment=686f7473706f74
+-A ufw-user-input -i wlan2 -p udp --dport 67 -j ACCEPT
+RULES
+cat >"$TEST_TMP/ufw-tuple-other-driver.sh" <<'DRIVER'
+user_rules=$(cat "$OMARCHY_HOTSPOT_UFW_RULES")
+if firewall_rules_file_tag_present "$user_rules" wlan2 10.55.0.0/24 dhcp; then
+  echo "foreign tuple comment matched owner_only" >&2; exit 1
+fi
+DRIVER
+run_isolated "$TEST_TMP/ufw-tuple-other-driver.sh"
+pass "lost-state owner detection recognizes UFW hex-encoded tuple comments"
+
+# Verify resolve_priv_helper prefers the installed root-owned helper
+# and the installed omarchy-hotspot-priv rejects non-privileged subcommands.
 if unshare --user --map-root-user true 2>/dev/null; then
   INSTALL_ROOT="$TEST_TMP/install-root"
   cat >"$TEST_TMP/install-helper-driver.sh" <<'DRIVER'
@@ -1994,6 +2037,15 @@ grep -Fq "<annotate key=\"org.freedesktop.policykit.exec.path\">$PRIV_HELPER_PAT
 grep -Fq "action.lookup(\"program\") === \"$PRIV_HELPER_PATH\"" "$POLKIT_RULE_PATH"
 # Verify resolve_priv_helper prefers the installed root-owned helper
 [[ $(resolve_priv_helper) == "$PRIV_HELPER_PATH" ]]
+# Verify the installed privileged helper rejects non-privileged subcommands
+for blocked_cmd in status secret toggle start apply qr alias-set alias-remove diagnose generate-password install-helper; do
+  set +e
+  blocked_out=$("$PRIV_HELPER_PATH" "$blocked_cmd" 2>&1)
+  blocked_rc=$?
+  set -e
+  (( blocked_rc != 0 )) || { echo "privileged helper allowed $blocked_cmd" >&2; exit 1; }
+  [[ $blocked_out == *"not permitted via the privileged helper"* ]] || { echo "unexpected error for $blocked_cmd: $blocked_out" >&2; exit 1; }
+done
 # Verify uninstall-helper removes all four artifacts cleanly
 uninstall_helper >/dev/null
 [[ ! -e $PRIV_HELPER_PATH && ! -e $NM_DISPATCHER_PATH && ! -e $POLKIT_POLICY_PATH && ! -e $POLKIT_RULE_PATH ]]

@@ -19,7 +19,7 @@ This plugin extends Omarchy's built-in `omarchy.network` bar widget (`clonedFrom
 
 - Omarchy with `omarchy-shell` and `omarchy plugin`
 - NetworkManager (Omarchy default)
-- `iw`, `dnsmasq`, and `qrencode` (shipped in current Omarchy; if missing: `sudo pacman -S --needed iw dnsmasq qrencode`)
+- `iw`, `dnsmasq`, `qrencode`, and `jq` (shipped in current Omarchy; if missing: `sudo pacman -S --needed iw dnsmasq qrencode jq`)
 - A Wi-Fi adapter that supports AP mode (`iw phy | grep -A10 'Supported interface modes'` should list `* AP`)
 
 ## Install

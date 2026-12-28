@@ -149,10 +149,10 @@ if [[ ${1:-} == "phy" ]]; then
       printf '%s\n' 'Wiphy phy0' '  Band 1:' '  Band 2:' '    * AP'
       ;;
     phy1)
-      printf '%s\n' 'Wiphy phy1' '  Band 3:' '    * AP'
+      printf '%s\n' 'Wiphy phy1' '  Band 4:' '    * AP'
       ;;
     '')
-      printf '%s\n' 'Wiphy phy0' '  Band 1:' '  Band 2:' '    * AP' 'Wiphy phy1' '  Band 3:' '    * AP'
+      printf '%s\n' 'Wiphy phy0' '  Band 1:' '  Band 2:' '    * AP' 'Wiphy phy1' '  Band 4:' '    * AP'
       ;;
     *) exit 1 ;;
   esac
@@ -1141,3 +1141,71 @@ KEY_MGMT_OUT=wpa-psk PMF_OUT=optional PSK_STORED="$PSK_STORED" QR_PAYLOAD_FILE="
 grep -Fq 'WIFI:T:WPA;S:Laptop;P:hotspotpass;;' "$QR_PAYLOAD_FILE" ||
   fail "qr emits T:WPA for mixed profile" "$(<"$QR_PAYLOAD_FILE")"
 pass "qr emits T:SAE for wpa3 profiles and T:WPA for wpa2/mixed profiles"
+
+# 5. QR escapes double quotes alongside \, ;, ,, : per Wi-Fi QR specification
+printf '%s\n' 'a"b\c;d,e:f' >"$PSK_STORED"
+KEY_MGMT_OUT=wpa-psk PMF_OUT=optional PSK_STORED="$PSK_STORED" QR_PAYLOAD_FILE="$QR_PAYLOAD_FILE" \
+  NMCLI_LOG="$TEST_TMP/nmcli.log" PATH="$APPLY_BIN:$PATH" OMARCHY_PATH="$ROOT" \
+  bash "$ROOT/hotspot.sh" qr >"$TEST_TMP/qr-escaped.out"
+grep -Fq 'WIFI:T:WPA;S:Laptop;P:a\"b\\c\;d\,e\:f;;' "$QR_PAYLOAD_FILE" ||
+  fail "qr escapes double quotes and delimiters in password" "$(<"$QR_PAYLOAD_FILE")"
+pass "qr escapes double quotes and delimiters in Wi-Fi QR payload"
+
+# 6. 6 GHz detection uses nl80211 Band 4 (not Band 3 / 60 GHz WiGig) and AP
+#    frequency is read from `iw dev <iface> info` when `link` reports Not connected.
+cat >"$APPLY_BIN/iw" <<'STUB'
+#!/bin/bash
+case "$*" in
+  "dev wlan1 info")
+    printf '%s\n' \
+      'Interface wlan1' \
+      '	type AP' \
+      '	wiphy 0' \
+      '	channel 6 (2437 MHz), width: 20 MHz, center1: 2437 MHz'
+    ;;
+  "dev wlan1 link")
+    printf '%s\n' 'Not connected.'
+    ;;
+  "phy phy0 info")
+    printf '%s\n' \
+      'Wiphy phy0' \
+      '	Band 1:' \
+      '	Band 3:' \
+      '		Frequencies:' \
+      '			* 58320 MHz [1] (10.0 dBm)' \
+      '	Band 4:' \
+      '		Frequencies:' \
+      '			* 5955.0 MHz [1] (20.0 dBm)' \
+      '		* AP'
+    ;;
+esac
+STUB
+chmod +x "$APPLY_BIN/iw"
+band4_status=$(HOTSPOT_ACTIVE=1 NMCLI_LOG="$TEST_TMP/nmcli.log" PATH="$APPLY_BIN:$PATH" OMARCHY_PATH="$ROOT" \
+  bash "$ROOT/hotspot.sh" status 2>/dev/null)
+grep -Fxq $'ap_bands\t2.4,6' <<<"$band4_status" ||
+  fail "ap_bands detects 6 GHz from nl80211 Band 4" "$band4_status"
+grep -Fxq $'freq\t2437' <<<"$band4_status" ||
+  fail "status reads AP frequency from iw dev info when link says Not connected" "$band4_status"
+
+cat >"$APPLY_BIN/iw" <<'STUB'
+#!/bin/bash
+case "$*" in
+  "dev wlan1 info") printf '%s\n' 'Interface wlan1' '	wiphy 0' ;;
+  "phy phy0 info")
+    printf '%s\n' \
+      'Wiphy phy0' \
+      '	Band 1:' \
+      '	Band 3:' \
+      '		Frequencies:' \
+      '			* 58320 MHz [1] (10.0 dBm)' \
+      '		* AP'
+    ;;
+esac
+STUB
+chmod +x "$APPLY_BIN/iw"
+wigig_status=$(NMCLI_LOG="$TEST_TMP/nmcli.log" PATH="$APPLY_BIN:$PATH" OMARCHY_PATH="$ROOT" \
+  bash "$ROOT/hotspot.sh" status 2>/dev/null)
+grep -Fxq $'ap_bands\t2.4' <<<"$wigig_status" ||
+  fail "60 GHz Band 3 is not misreported as 6 GHz" "$wigig_status"
+pass "ap_bands maps nl80211 Band 4 to 6 GHz and reads AP freq from iw dev info"

@@ -101,4 +101,8 @@ assert(/hotspotActionProc\.signal\(15\)/.test(panelSource), 'Panel.qml signals h
 assert(/hotspotErr\.text[\s\S]*?\.slice\(0,\s*500\)/.test(panelSource), 'Panel.qml slices hotspot action stderr to 500 characters')
 assert(/payload\.ssid\s*=\s*hotspot\.ssid/.test(panelSource) && !/payload\.ssid\s*=\s*hotspotSsid/.test(panelSource), 'Panel.qml passes on-air hotspot.ssid (not unsaved draft) to QR')
 assert(/\[hotspotCommand,\s*"secret"\]/.test(panelSource) && !/next\.password/.test(panelSource), 'Panel.qml fetches PSK via dedicated secret subcommand instead of status polling')
+assert(/onHotspotAvailableChanged:/.test(panelSource), 'Panel.qml evacuates cursor when hotspotAvailable becomes false')
+assert(/id:\s*hotspotStatusLine[\s\S]*?anchors\.left:\s*hotspotHeader\.right/.test(panelSource), 'Panel.qml constrains hotspotStatusLine width so elide prevents overlap')
+assert(/id:\s*hotspotPwField[\s\S]*?onAccepted:\s*root\.applyHotspot\(\)/.test(panelSource), 'Panel.qml submits hotspot credentials on Enter in password field')
+assert(/hotspotPendingAction\s*=\s*"toggle"/.test(panelSource), 'Panel.qml defers IPC toggleHotspot until initial hotspot status loads')
 JS
